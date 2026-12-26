@@ -82,6 +82,8 @@ const std::vector<Setting> kSettings = {
      {{"-1", "Game default"}, {"0", "Off"}, {"1", "1x"}, {"2", "2x"}, {"3", "4x"}, {"4", "8x"},
       {"5", "16x"}}},
     {"Graphics", "native_2x_msaa", "Native 2x MSAA", Kind::Bool, Toml::Bool, "true", {}},
+    {"Graphics", "native_renderer", "Direct renderer (experimental)", Kind::Bool, Toml::Bool, "false",
+     {}, "Draw with the native renderer instead of the SDK's Xenos emulation. Restart after changing."},
 
     {"Game", "skip_intro", "Skip intro movie", Kind::Bool, Toml::Bool, "true", {}},
     {"Game", "audio_mute", "Mute audio", Kind::Bool, Toml::Bool, "false", {}},
@@ -442,8 +444,12 @@ int main(int, char**) {
   const char* base = SDL_GetBasePath();
   g_dir = base ? fs::path(base) : fs::current_path();
   g_exe = g_dir / "nhl3on3";
-  g_config = g_dir / "nhl3on3.toml";
-  g_args_path = g_dir / "nhl3on3_launcher_args.txt";
+  const char* data = std::getenv("RECOMPLAUNCHER_DATA");
+  const fs::path data_dir = (data && *data) ? fs::path(data) : g_dir;
+  std::error_code data_ec;
+  fs::create_directories(data_dir, data_ec);
+  g_config = data_dir / "nhl3on3.toml";
+  g_args_path = data_dir / "nhl3on3_launcher_args.txt";
   Load();
 
   float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());

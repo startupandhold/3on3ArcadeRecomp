@@ -12,8 +12,12 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $ScriptPath = $MyInvocation.MyCommand.Path
 $Dir = Split-Path -Parent $ScriptPath
 $Exe = Join-Path $Dir 'nhl3on3.exe'
-$ConfigPath = Join-Path $Dir 'nhl3on3.toml'
-$ArgsPath = Join-Path $Dir 'nhl3on3_launcher_args.txt'
+$DataDir = if ($env:RECOMPLAUNCHER_DATA) { $env:RECOMPLAUNCHER_DATA } else { $Dir }
+if ($env:RECOMPLAUNCHER_DATA) {
+  New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+}
+$ConfigPath = Join-Path $DataDir 'nhl3on3.toml'
+$ArgsPath = Join-Path $DataDir 'nhl3on3_launcher_args.txt'
 $VersionPath = Join-Path $Dir 'version.txt'
 
 # Files unpacked from a downloaded zip carry the "downloaded from the internet"
@@ -49,6 +53,8 @@ $Settings = @(
   @{ Tab = 'Graphics'; Key = 'anisotropic_override'; Label = 'Anisotropic filtering'; Kind = 'choice'; Toml = 'int'; Default = '3'
      Choices = [ordered]@{ '-1' = 'Game default'; '0' = 'Off'; '1' = '1x'; '2' = '2x'; '3' = '4x'; '4' = '8x'; '5' = '16x' } }
   @{ Tab = 'Graphics'; Key = 'native_2x_msaa'; Label = 'Native 2x MSAA'; Kind = 'bool'; Toml = 'bool'; Default = 'true' }
+  @{ Tab = 'Graphics'; Key = 'native_renderer'; Label = 'Direct renderer (experimental)'; Kind = 'bool'; Toml = 'bool'; Default = 'false'
+     Tip = 'Draw with the native renderer instead of the SDK''s Xenos emulation. Restart after changing.' }
 
   @{ Tab = 'Game'; Key = 'skip_intro'; Label = 'Skip intro movie'; Kind = 'bool'; Toml = 'bool'; Default = 'true' }
   @{ Tab = 'Game'; Key = 'audio_mute'; Label = 'Mute audio'; Kind = 'bool'; Toml = 'bool'; Default = 'false' }
@@ -729,7 +735,9 @@ $updateButton.Add_Click({
 })
 
 $form.Add_Shown({
-  if ($Version) {
+  if ($env:RECOMPLAUNCHER) {
+    Show-Banner 'RecompLauncher keeps this up to date.' $null
+  } elseif ($Version) {
     $Update.State = 'checking'
     $Update.Client = New-WebClient
     $Update.Task = $Update.Client.DownloadStringTaskAsync("https://api.github.com/repos/$Repo/releases/latest")

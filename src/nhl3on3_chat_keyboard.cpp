@@ -12,18 +12,19 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <string_view>
 
-#include <rex/logging.h>
+#include <rex/bit.h>
+#include <rex/input_keys.h>
+#include <rex/logging/log_category.h>
 #include <rex/ui/ui_event.h>
-#include <rex/ui/virtual_key.h>
-#include <rex/ui/window.h>
-#include <rex/ui/window_listener.h>
-#include <rex/ui/windowed_app_context.h>
+#include <rex/ui/ui_system.h>
 
 namespace nhl3on3::chat_keyboard {
 namespace {
 
-using rex::ui::VirtualKey;
+using rex::KeyModifiers;
+using rex::VirtualKey;
 
 constexpr uint8_t kDevTypeKeyboard = 2;
 constexpr uint16_t kKeystrokeKeyDown = 0x0001;
@@ -41,8 +42,7 @@ std::atomic<bool> g_shown{false};
 std::mutex g_mutex;
 std::deque<Keystroke> g_queue;
 std::chrono::steady_clock::time_point g_last_pop;
-rex::ui::WindowedAppContext* g_context = nullptr;
-rex::ui::Window* g_window = nullptr;
+rex::ScopeGuard g_listener_guard;
 
 void StoreBE16(uint8_t* p, uint16_t v) {
   p[0] = uint8_t(v >> 8);
@@ -56,61 +56,51 @@ void Queue(uint16_t virtual_key, uint16_t unicode) {
   }
 }
 
-class Listener : public rex::ui::WindowInputListener {
+class Listener : public rex::ui::IUIEventListener {
  public:
-  void OnKeyDown(rex::ui::KeyEvent& e) override {
-    if (!g_shown || e.is_alt_pressed() || e.is_ctrl_pressed()) {
-      return;
-    }
-    const auto key = e.virtual_key();
-    if (key >= VirtualKey::kF1 && key <= VirtualKey::kF24) {
-      return;
-    }
-    if (key == VirtualKey::kBack || key == VirtualKey::kReturn || key == VirtualKey::kEscape) {
-      Queue(uint16_t(key), 0);
-    }
-    // Characters arrive as OnKeyChar.
-    e.set_handled(true);
-  }
+  void OnUIEvent(const rex::ui::UIEvent&) override {}
 
-  void OnKeyChar(rex::ui::KeyEvent& e) override {
+  void OnInputEvent(rex::InputEvent& e) override {
     if (!g_shown) {
       return;
     }
-    const uint32_t c = uint32_t(e.virtual_key());
-    if (c < 0x20 || c > 0xFFFF || c == 0x7F) {
-      return;
+    if (e.type == rex::InputEvent::Type::kKeyDown) {
+      if (rex::HasFlags(e.modifiers, KeyModifiers::kAlt) ||
+          rex::HasFlags(e.modifiers, KeyModifiers::kCtrl)) {
+        return;
+      }
+      const auto key = e.key;
+      if (key >= VirtualKey::kF1 && key <= VirtualKey::kF24) {
+        return;
+      }
+      if (key == VirtualKey::kBack || key == VirtualKey::kReturn || key == VirtualKey::kEscape) {
+        Queue(uint16_t(key), 0);
+      }
+      // Characters arrive as kKeyChar.
+      e.handled = true;
+    } else if (e.type == rex::InputEvent::Type::kKeyChar) {
+      const uint32_t c = e.character;
+      if (c < 0x20 || c > 0xFFFF || c == 0x7F) {
+        return;
+      }
+      // Only Space goes by virtual key; 0 keeps a character from being read as
+      // one of the function keys.
+      Queue(c == ' ' ? uint16_t(VirtualKey::kSpace) : 0, uint16_t(c));
+      e.handled = true;
     }
-    // Only Space goes by virtual key; 0 keeps a character from being read as
-    // one of the function keys.
-    Queue(c == ' ' ? uint16_t(VirtualKey::kSpace) : 0, uint16_t(c));
-    e.set_handled(true);
   }
 };
 
 Listener g_listener;
 
-void SetTextInput(bool active) {
-  if (!g_context) {
-    return;
-  }
-  g_context->CallInUIThread([active] {
-    if (g_window) {
-      g_window->SetTextInputActive(active);
-    }
-  });
-}
-
 }  // namespace
 
-void Attach(rex::ui::WindowedAppContext& context, rex::ui::Window* window) {
-  if (!window) {
-    return;
-  }
-  g_context = &context;
-  g_window = window;
-  // Ahead of the controller emulation and the app's own binds.
-  window->AddInputListener(&g_listener, 1000);
+void Attach(rex::ui::IUISystem& ui) {
+  g_listener_guard = ui.AddEventListener(g_listener);
+}
+
+void Detach() {
+  g_listener_guard.Reset();
 }
 
 void NoteUiTrace(std::string_view text) {
@@ -129,7 +119,6 @@ void NoteUiTrace(std::string_view text) {
     std::lock_guard lock(g_mutex);
     g_queue.clear();
   }
-  SetTextInput(shown);
   REXLOG_INFO("[ui] on-screen keyboard {}; PC keyboard typing {}", shown ? "shown" : "hidden",
               shown ? "on" : "off");
 }

@@ -7,14 +7,16 @@
 #include <string_view>
 
 namespace rex::ui {
-class Window;
-class WindowedAppContext;
+class IUISystem;
 }  // namespace rex::ui
 
 namespace nhl3on3::chat_keyboard {
 
 // Starts listening to the window's keyboard. UI thread.
-void Attach(rex::ui::WindowedAppContext& context, rex::ui::Window* window);
+void Attach(rex::ui::IUISystem& ui);
+
+// Stops listening. Before the UI system goes away.
+void Detach();
 
 // Every front-end trace() line; the on-screen keyboard reports being shown
 // and hidden through them.

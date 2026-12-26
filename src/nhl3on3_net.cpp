@@ -9,6 +9,7 @@
 //     where a Blaze-compatible server is expected.
 // Every lookup and outgoing connection is logged with the "[net]" prefix.
 
+#include <format>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -45,69 +46,17 @@
 #include <unistd.h>
 #endif
 
-#include <rex/cvar.h>
-#include <rex/kernel/xboxkrnl/threading.h>
-#include <rex/logging.h>
-#include <rex/ppc/func.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
-#include <rex/system/xam/user_profile.h>
-#include <rex/system/xsocket.h>
-#include <rex/system/xmemory.h>
+#include <rex/kernel/xboxkrnl.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
 
+#include "nhl3on3_guest.h"
 #include "nhl3on3_lockstep_relay.h"
 #include "nhl3on3_roster.h"
 #include "nhl3on3_settings.h"
 #include "nhl3on3_team_lobby.h"
 #include "runtime_export.h"
-
-REXCVAR_DEFINE_BOOL(online, false, "NHL3on3/Online",
-                    "Emulate a signed-in Xbox LIVE profile and network stack for online play")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_STRING(online_server, "nhl3on3-turtle.fly.dev", "NHL3on3/Online",
-                      "Host or IPv4 address of the Blaze server; all game DNS/LSP lookups "
-                      "resolve here")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_STRING(online_ip, "", "NHL3on3/Online",
-                      "IPv4 address advertised to other players (empty = detect the LAN "
-                      "address; set to a VPN address such as Radmin/ZeroTier to play over it)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_STRING(online_xuid, "", "NHL3on3/Online",
-                      "Online XUID as 16 hex digits (empty = derived from the advertised IP)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_STRING(online_gamertag, "", "NHL3on3/Online",
-                      "Gamertag shown online, up to 15 characters (empty = profile name); "
-                      "each local instance needs its own")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_INT32(online_local_users, 1, "NHL3on3/Online",
-                     "Local players signed in to LIVE (1-4), one per controller; extra "
-                     "players get their own XUID and a guest-style gamertag such as 'Name(1)'")
-    .range(1, 4)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_INT32(team_play, 8, "NHL3on3/Online",
-                     "Most consoles in an online team play match (3-8). Team play is the "
-                     "online menu's ONLINE TEAM PLAY entry (the renamed unranked quick "
-                     "match): the server opens a game once two players search, others "
-                     "join it on Select Sides, and it starts when everyone is ready. "
-                     "0 = off (unranked is the stock two-console game)")
-    .range(0, 8)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_BOOL(online_tunnel, true, "NHL3on3/Online",
-                    "Send game traffic between players through the online server, so no "
-                    "ports need forwarding (needs the dedicated server, server/; falls back "
-                    "to direct play if it does not answer); off = connect to players directly")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_INT32(online_service_port, 42127, "NHL3on3/Online",
-                     "Port reported for the game's Xbox LIVE service (XOnlineGetServiceInfo)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+#include "nhl3on3_config.h"
 
 namespace {
 
@@ -231,7 +180,7 @@ uint32_t DetectLocalIp() {
 }
 
 bool Online() {
-  return REXCVAR_GET(online);
+  return NHL3_CFG(online);
 }
 
 //----------------------------------------------------------------------------
@@ -653,13 +602,13 @@ const NetState& State() {
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
     NetState s;
-    if (uint32_t server = ResolveIpv4(REXCVAR_GET(online_server))) {
+    if (uint32_t server = ResolveIpv4(NHL3_CFG(online_server))) {
       s.server_ip = server;
     } else {
-      REXLOG_ERROR("[net] could not resolve online_server '{}'", REXCVAR_GET(online_server));
+      REXLOG_ERROR("[net] could not resolve online_server '{}'", NHL3_CFG(online_server));
     }
     uint32_t ip = 0;
-    if (Online() && REXCVAR_GET(online_tunnel)) {
+    if (Online() && NHL3_CFG(online_tunnel)) {
       ip = TunnelRegister(s.server_ip);
       if (ip) {
         REXLOG_INFO("[net] tunnel: server {}:{} assigned {}", FormatIp(s.server_ip), kTunnelPort,
@@ -675,7 +624,7 @@ const NetState& State() {
       }
     }
     if (!ip) {
-      const std::string ip_setting = REXCVAR_GET(online_ip);
+      const std::string ip_setting = NHL3_CFG(online_ip);
       ip = ip_setting.empty() ? DetectLocalIp() : ResolveIpv4(ip_setting);
       if (!ip && Online()) {
         REXLOG_WARN("[net] could not {} the local address; advertising {} instead, so other "
@@ -687,7 +636,7 @@ const NetState& State() {
     if (ip) {
       s.local_ip = ip;
     }
-    const std::string xuid_setting = REXCVAR_GET(online_xuid);
+    const std::string xuid_setting = NHL3_CFG(online_xuid);
     s.xuid = 0x0009000000000000ull | (uint64_t(0xEA09) << 32) | s.local_ip;
     if (!xuid_setting.empty()) {
       try {
@@ -751,7 +700,7 @@ void FillXnAddr(XnAddr& xna, uint32_t ip) {
 }
 
 uint32_t LocalUsers() {
-  return uint32_t(std::clamp(REXCVAR_GET(online_local_users), 1, 4));
+  return uint32_t(std::clamp(NHL3_CFG(online_local_users), 1, 4));
 }
 
 bool IsOnlineUser(uint32_t user_index) {
@@ -764,9 +713,10 @@ uint64_t UserXuid(uint32_t user_index) {
 
 // Extra local players are named like Xbox guests: "Gamertag(1)", "Gamertag(2)".
 std::string UserGamertag(uint32_t user_index) {
-  std::string gamertag = REXCVAR_GET(online_gamertag);
+  std::string gamertag = NHL3_CFG(online_gamertag);
   if (gamertag.empty()) {
-    gamertag = REX_KERNEL_STATE()->user_profile()->name();
+    // The SDK publishes no profile accessor; its default profile is "User".
+    gamertag = "User";
   }
   if (user_index == 0) {
     return gamertag.substr(0, 15);
@@ -778,7 +728,7 @@ std::string UserGamertag(uint32_t user_index) {
 // Overwrites a NUL-terminated guest name buffer with the user's gamertag. User
 // 0 keeps the profile name unless online_gamertag is set.
 void StoreGamertag(uint32_t user_index, uint8_t* buffer, uint32_t size) {
-  if (size == 0 || (user_index == 0 && REXCVAR_GET(online_gamertag).empty())) {
+  if (size == 0 || (user_index == 0 && NHL3_CFG(online_gamertag).empty())) {
     return;
   }
   const std::string gamertag = UserGamertag(user_index);
@@ -798,13 +748,13 @@ uint32_t XnAddrToIp(const XnAddr& xna) {
 
 void SignalEvent(uint32_t handle) {
   if (handle) {
-    rex::kernel::xboxkrnl::xeNtSetEvent(handle, nullptr);
+    rex::kernel::xboxkrnl::NtSetEvent(handle, nullptr);
   }
 }
 
 template <typename T>
 T* GuestAlloc(uint8_t* base, uint32_t& guest_address) {
-  guest_address = REX_KERNEL_MEMORY()->SystemHeapAlloc(sizeof(T));
+  guest_address = nhl3on3::AllocGuestBuffer(sizeof(T));
   auto* host = reinterpret_cast<T*>(base + guest_address);
   std::memset(host, 0, sizeof(T));
   return host;
@@ -855,7 +805,7 @@ void LogSockaddr(const char* what, uint32_t socket, const uint8_t* sa) {
 // Profile: signed in to LIVE with an online XUID.
 //----------------------------------------------------------------------------
 
-extern "C" REX_FUNC(__imp__XamUserGetSigninState) {
+REX_HOOK_RAW(__imp__XamUserGetSigninState) {
   NHL3ON3_TRACE("XamUserGetSigninState");
   NHL3ON3_ORIGINAL(__imp__XamUserGetSigninState);
   if (!Online()) {
@@ -864,7 +814,7 @@ extern "C" REX_FUNC(__imp__XamUserGetSigninState) {
   ctx.r3.u64 = IsOnlineUser(ctx.r3.u32) ? kSigninStateSignedInToLive : 0;
 }
 
-extern "C" REX_FUNC(__imp__XamUserGetSigninInfo) {
+REX_HOOK_RAW(__imp__XamUserGetSigninInfo) {
   NHL3ON3_TRACE("XamUserGetSigninInfo");
   NHL3ON3_ORIGINAL(__imp__XamUserGetSigninInfo);
   const uint32_t user_index = ctx.r3.u32;
@@ -880,7 +830,7 @@ extern "C" REX_FUNC(__imp__XamUserGetSigninInfo) {
 }
 
 // (user_index, char* buffer, buffer_len)
-extern "C" REX_FUNC(__imp__XamUserGetName) {
+REX_HOOK_RAW(__imp__XamUserGetName) {
   NHL3ON3_TRACE("XamUserGetName");
   NHL3ON3_ORIGINAL(__imp__XamUserGetName);
   const uint32_t user_index = ctx.r3.u32, buffer = ctx.r4.u32, length = ctx.r5.u32;
@@ -891,7 +841,7 @@ extern "C" REX_FUNC(__imp__XamUserGetName) {
   }
 }
 
-extern "C" REX_FUNC(__imp__XamUserGetXUID) {
+REX_HOOK_RAW(__imp__XamUserGetXUID) {
   NHL3ON3_TRACE("XamUserGetXUID");
   NHL3ON3_ORIGINAL(__imp__XamUserGetXUID);
   if (!IsOnlineUser(ctx.r3.u32) || !ctx.r5.u32) {
@@ -901,7 +851,7 @@ extern "C" REX_FUNC(__imp__XamUserGetXUID) {
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(__imp__XamUserCheckPrivilege) {
+REX_HOOK_RAW(__imp__XamUserCheckPrivilege) {
   NHL3ON3_TRACE("XamUserCheckPrivilege");
   NHL3ON3_ORIGINAL(__imp__XamUserCheckPrivilege);
   if (!Online()) {
@@ -917,7 +867,7 @@ extern "C" REX_FUNC(__imp__XamUserCheckPrivilege) {
 // XNet addressing.
 //----------------------------------------------------------------------------
 
-extern "C" REX_FUNC(__imp__NetDll_XNetGetEthernetLinkStatus) {
+REX_HOOK_RAW(__imp__NetDll_XNetGetEthernetLinkStatus) {
   NHL3ON3_TRACE("XNetGetEthernetLinkStatus");
   NHL3ON3_ORIGINAL(__imp__NetDll_XNetGetEthernetLinkStatus);
   if (!Online()) {
@@ -926,7 +876,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetGetEthernetLinkStatus) {
   ctx.r3.u64 = kEthernetLinkActive100Full;
 }
 
-extern "C" REX_FUNC(__imp__NetDll_XNetGetTitleXnAddr) {
+REX_HOOK_RAW(__imp__NetDll_XNetGetTitleXnAddr) {
   NHL3ON3_TRACE("XNetGetTitleXnAddr");
   NHL3ON3_ORIGINAL(__imp__NetDll_XNetGetTitleXnAddr);
   if (!Online()) {
@@ -939,7 +889,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetGetTitleXnAddr) {
 }
 
 // (caller, const XNADDR*, const XNKID*, IN_ADDR* out)
-extern "C" REX_FUNC(__imp__NetDll_XNetXnAddrToInAddr) {
+REX_HOOK_RAW(__imp__NetDll_XNetXnAddrToInAddr) {
   NHL3ON3_TRACE("XNetXnAddrToInAddr");
   NHL3ON3_ORIGINAL(__imp__NetDll_XNetXnAddrToInAddr);
   if (!Online()) {
@@ -960,7 +910,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetXnAddrToInAddr) {
 }
 
 // (caller, IN_ADDR, XNADDR* out, XNKID* out)
-extern "C" REX_FUNC(__imp__NetDll_XNetInAddrToXnAddr) {
+REX_HOOK_RAW(__imp__NetDll_XNetInAddrToXnAddr) {
   NHL3ON3_TRACE("XNetInAddrToXnAddr");
   NHL3ON3_ORIGINAL(__imp__NetDll_XNetInAddrToXnAddr);
   if (!Online()) {
@@ -976,7 +926,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetInAddrToXnAddr) {
 }
 
 // (caller, IN_ADDR server, DWORD service_id, IN_ADDR* out)
-extern "C" REX_FUNC(__imp__NetDll_XNetServerToInAddr) {
+REX_HOOK_RAW(__imp__NetDll_XNetServerToInAddr) {
   NHL3ON3_TRACE("XNetServerToInAddr");
   if (!Online()) {
     ctx.r3.u64 = 0x2726;
@@ -990,7 +940,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetServerToInAddr) {
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(__imp__NetDll_XNetConnect) {
+REX_HOOK_RAW(__imp__NetDll_XNetConnect) {
   NHL3ON3_TRACE("XNetConnect");
   if (Online()) {
     REXLOG_INFO("[net] XNetConnect({})", FormatIp(ctx.r4.u32));
@@ -998,7 +948,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetConnect) {
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(__imp__NetDll_XNetGetConnectStatus) {
+REX_HOOK_RAW(__imp__NetDll_XNetGetConnectStatus) {
   NHL3ON3_TRACE("XNetGetConnectStatus");
   ctx.r3.u64 = Online() ? kConnectStatusConnected : 0;
 }
@@ -1009,7 +959,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetGetConnectStatus) {
 //----------------------------------------------------------------------------
 
 // (caller, XNKID* out, XNKEY* out)
-extern "C" REX_FUNC(__imp__NetDll_XNetCreateKey) {
+REX_HOOK_RAW(__imp__NetDll_XNetCreateKey) {
   NHL3ON3_TRACE("XNetCreateKey");
   static std::mutex mutex;
   static std::mt19937_64 rng{std::random_device{}()};
@@ -1026,12 +976,12 @@ extern "C" REX_FUNC(__imp__NetDll_XNetCreateKey) {
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(__imp__NetDll_XNetRegisterKey) {
+REX_HOOK_RAW(__imp__NetDll_XNetRegisterKey) {
   NHL3ON3_TRACE("XNetRegisterKey");
   ctx.r3.u64 = 0;
 }
 
-extern "C" REX_FUNC(__imp__NetDll_XNetUnregisterKey) {
+REX_HOOK_RAW(__imp__NetDll_XNetUnregisterKey) {
   NHL3ON3_TRACE("XNetUnregisterKey");
   ctx.r3.u64 = 0;
 }
@@ -1039,7 +989,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetUnregisterKey) {
 // (app, message, arg1, arg2). DirtySDK requires XOnlineGetServiceInfo (app FC,
 // message 58007) to report an address for the title's LIVE service, otherwise
 // NetConn fails with '-svc' and the game shows "sign-in required".
-extern "C" REX_FUNC(__imp__XMsgInProcessCall) {
+REX_HOOK_RAW(__imp__XMsgInProcessCall) {
   NHL3ON3_ORIGINAL(__imp__XMsgInProcessCall);
   constexpr uint32_t kXLiveBaseApp = 0xFC;
   constexpr uint32_t kGetServiceInfo = 0x00058007;
@@ -1057,7 +1007,7 @@ extern "C" REX_FUNC(__imp__XMsgInProcessCall) {
     return;
   }
   const uint32_t service_id = ctx.r5.u32, info = ctx.r6.u32;
-  const uint16_t port = uint16_t(REXCVAR_GET(online_service_port));
+  const uint16_t port = uint16_t(NHL3_CFG(online_service_port));
   REXLOG_INFO("[net] XOnlineGetServiceInfo(service {:08X}) -> {}:{}", service_id,
               FormatIp(State().server_ip), port);
   if (info) {
@@ -1075,7 +1025,7 @@ extern "C" REX_FUNC(__imp__XMsgInProcessCall) {
 //----------------------------------------------------------------------------
 
 // (caller, const char* host, WSAEVENT, XNDNS** out)
-extern "C" REX_FUNC(__imp__NetDll_XNetDnsLookup) {
+REX_HOOK_RAW(__imp__NetDll_XNetDnsLookup) {
   NHL3ON3_TRACE("XNetDnsLookup");
   NHL3ON3_ORIGINAL(__imp__NetDll_XNetDnsLookup);
   if (!Online()) {
@@ -1096,7 +1046,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetDnsLookup) {
 }
 
 // (caller, DWORD flags, WSAEVENT, XNQOS** out)
-extern "C" REX_FUNC(__imp__NetDll_XNetQosServiceLookup) {
+REX_HOOK_RAW(__imp__NetDll_XNetQosServiceLookup) {
   NHL3ON3_TRACE("XNetQosServiceLookup");
   NHL3ON3_ORIGINAL(__imp__NetDll_XNetQosServiceLookup);
   if (!Online()) {
@@ -1124,7 +1074,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetQosServiceLookup) {
 // Socket tracing, to discover which servers and ports the game expects.
 //----------------------------------------------------------------------------
 
-extern "C" REX_FUNC(__imp__NetDll_connect) {
+REX_HOOK_RAW(__imp__NetDll_connect) {
   NHL3ON3_TRACE("connect");
   NHL3ON3_ORIGINAL(__imp__NetDll_connect);
   if (Online() && ctx.r5.u32) {
@@ -1138,7 +1088,7 @@ extern "C" REX_FUNC(__imp__NetDll_connect) {
 // wildcard sockets to its own address lets both use the game's fixed ports.
 // Through the tunnel, datagram sockets bind an ephemeral port instead and are
 // known to peers by the requested one (see Tunnel::ports).
-extern "C" REX_FUNC(__imp__NetDll_bind) {
+REX_HOOK_RAW(__imp__NetDll_bind) {
   NHL3ON3_TRACE("bind");
   NHL3ON3_ORIGINAL(__imp__NetDll_bind);
   const uint32_t socket = ctx.r4.u32;
@@ -1190,7 +1140,7 @@ void LogSocketCall(const char* name, std::atomic<uint64_t>& last, const uint32_t
 
 }  // namespace
 
-extern "C" REX_FUNC(__imp__NetDll_WSAGetLastError);
+REX_EXTERN(__imp__NetDll_WSAGetLastError);
 
 namespace {
 
@@ -1467,7 +1417,7 @@ void CountDatagram(const char* what, uint32_t socket, uint32_t ip, uint16_t port
   if (n <= 12 || (n & (n - 1)) == 0) {
     std::string hex;
     for (int i = 0; i < std::min(length, 48); ++i) {
-      hex += fmt::format("{:02X}", data[i]);
+      hex += std::format("{:02X}", data[i]);
     }
     REXLOG_INFO("[net] {} {:X} #{} {} {}:{} len {} [{}]", what, socket, n,
                 what[0] == 'r' ? "from" : "to", FormatIp(ip), port, length, hex);
@@ -1493,12 +1443,12 @@ bool IsDatagram(uint32_t socket) {
 }
 
 bool NativeHandle(uint32_t socket, NativeSocket& out) {
-  auto object = REX_KERNEL_OBJECTS()->LookupObject<rex::system::XSocket>(socket);
-  if (!object) {
-    return false;
-  }
-  out = NativeSocket(object->native_handle());
-  return true;
+  // The 0.14 SDK keeps its socket objects private, so the native socket behind
+  // a guest handle is out of reach. Callers fall back to the SDK's own handling
+  // (datagram relay, tunnel and error repair are inactive until that changes).
+  (void)socket;
+  (void)out;
+  return false;
 }
 
 // The runtime's stream recv/send can fail without setting a socket error, so
@@ -1727,7 +1677,7 @@ void StartRecvWatcher() {
 }  // namespace
 
 // (caller, socket, buffer, length, flags, sockaddr* from, int* fromlen)
-extern "C" REX_FUNC(__imp__NetDll_recvfrom) {
+REX_HOOK_RAW(__imp__NetDll_recvfrom) {
   NHL3ON3_ORIGINAL(__imp__NetDll_recvfrom);
   const uint32_t socket = ctx.r4.u32;
   NativeSocket native;
@@ -1747,7 +1697,7 @@ extern "C" REX_FUNC(__imp__NetDll_recvfrom) {
 // CommUDP reads each open socket's bound port to share one socket between all
 // peers on the game port; without it a second peer gets a socket of its own
 // whose bind fails, and that connection never comes up.
-extern "C" REX_FUNC(__imp__NetDll_getsockname) {
+REX_HOOK_RAW(__imp__NetDll_getsockname) {
   const uint32_t socket = ctx.r4.u32, name = ctx.r5.u32, namelen = ctx.r6.u32;
   NativeSocket native;
   sockaddr_in local{};
@@ -1773,7 +1723,7 @@ extern "C" REX_FUNC(__imp__NetDll_getsockname) {
 // on the wire, while CommUDP keeps matching replies against the real peer
 // address. Instances sharing one PC listen on their own loopback address, so
 // that traffic is redirected to the peer XNetXnAddrToInAddr resolved.
-extern "C" REX_FUNC(__imp__NetDll_sendto) {
+REX_HOOK_RAW(__imp__NetDll_sendto) {
   NHL3ON3_ORIGINAL(__imp__NetDll_sendto);
   const uint32_t socket = ctx.r4.u32, buffer = ctx.r5.u32, length = ctx.r6.u32,
                  to = ctx.r8.u32;
@@ -1811,7 +1761,7 @@ extern "C" REX_FUNC(__imp__NetDll_sendto) {
     LogDatagramStack(socket, ctx, base);
   }
   LogOnChange("sendto", socket,
-              fmt::format("to {}:{}{} = {} error {}", FormatIp(requested), port,
+              std::format("to {}:{}{} = {} error {}", FormatIp(requested), port,
                           ip != requested ? " -> " + FormatIp(ip) : "",
                           n < 0 ? "fail" : "ok", error));
   ctx.r3.u64 = uint32_t(n);
@@ -1819,7 +1769,7 @@ extern "C" REX_FUNC(__imp__NetDll_sendto) {
 
 // (caller, socket, WSABUF* buffers, count, DWORD* received, DWORD* flags,
 //  sockaddr* from, int* fromlen, [stack] OVERLAPPED*, completion routine)
-extern "C" REX_FUNC(__imp__NetDll_WSARecvFrom) {
+REX_HOOK_RAW(__imp__NetDll_WSARecvFrom) {
   NHL3ON3_ORIGINAL(__imp__NetDll_WSARecvFrom);
   const uint32_t socket = ctx.r4.u32, buffers = ctx.r5.u32, count = ctx.r6.u32,
                  received = ctx.r7.u32, flags = ctx.r8.u32, from = ctx.r9.u32,
@@ -1864,7 +1814,7 @@ extern "C" REX_FUNC(__imp__NetDll_WSARecvFrom) {
 }
 
 // (caller, socket, OVERLAPPED*, DWORD* transferred, wait, DWORD* flags)
-extern "C" REX_FUNC(__imp__NetDll_WSAGetOverlappedResult) {
+REX_HOOK_RAW(__imp__NetDll_WSAGetOverlappedResult) {
   NHL3ON3_ORIGINAL(__imp__NetDll_WSAGetOverlappedResult);
   const uint32_t overlapped = ctx.r5.u32, transferred = ctx.r6.u32, flags = ctx.r8.u32;
   PendingRecv op;
@@ -1910,7 +1860,7 @@ extern "C" REX_FUNC(__imp__NetDll_WSAGetOverlappedResult) {
 // The runtime passes wait_all straight through as the NT wait type, where 0
 // is WaitAll, so a wait for any one event (DirtySDK's receive thread) sleeps
 // until every event fires. It also passes finite timeouts as absolute times.
-extern "C" REX_FUNC(__imp__NetDll_WSAWaitForMultipleEvents) {
+REX_HOOK_RAW(__imp__NetDll_WSAWaitForMultipleEvents) {
   constexpr uint32_t kWaitAll = 0, kWaitAny = 1, kUserMode = 1;
   constexpr uint32_t kStatusAlerted = 0x101;
   constexpr uint32_t kWsaWaitFailed = 0xFFFFFFFF, kErrorInvalidParameter = 87;
@@ -1924,8 +1874,8 @@ extern "C" REX_FUNC(__imp__NetDll_WSAWaitForMultipleEvents) {
   uint64_t timeout = uint64_t(-int64_t(timeout_ms) * 10000);
   uint32_t status;
   do {
-    status = rex::kernel::xboxkrnl::xeNtWaitForMultipleObjectsEx(
-        count, reinterpret_cast<rex::be<uint32_t>*>(base + events),
+    status = rex::kernel::xboxkrnl::NtWaitForMultipleObjectsEx(
+        count, reinterpret_cast<rex::be_u32*>(base + events),
         wait_all ? kWaitAll : kWaitAny, kUserMode, alertable,
         timeout_ms == 0xFFFFFFFF ? nullptr : &timeout);
   } while (status == kStatusAlerted);
@@ -1937,7 +1887,7 @@ extern "C" REX_FUNC(__imp__NetDll_WSAWaitForMultipleEvents) {
   ctx.r3.u64 = status;
 }
 
-extern "C" REX_FUNC(__imp__NetDll_closesocket) {
+REX_HOOK_RAW(__imp__NetDll_closesocket) {
   NHL3ON3_ORIGINAL(__imp__NetDll_closesocket);
   const uint32_t socket = ctx.r4.u32;
   {
@@ -1961,7 +1911,7 @@ NHL3ON3_SOCKET_TRACE(ioctlsocket)
 // Winsock fd_sets are a count plus a handle array and ignore nfds; passing
 // them through to POSIX select checks the wrong descriptors (nfds is 1), so a
 // connecting socket never reports writable. Poll the native handles instead.
-extern "C" REX_FUNC(__imp__NetDll_select) {
+REX_HOOK_RAW(__imp__NetDll_select) {
   constexpr uint32_t kMaxSet = 64;
   const uint32_t sets[3] = {ctx.r5.u32, ctx.r6.u32, ctx.r7.u32};
   const uint32_t timeout = ctx.r8.u32;
@@ -2021,7 +1971,7 @@ extern "C" REX_FUNC(__imp__NetDll_select) {
 
 // FIONBIO's Winsock code means nothing to the POSIX ioctl, so non-blocking
 // mode never took effect and recv could stall the game thread.
-extern "C" REX_FUNC(__imp__NetDll_ioctlsocket) {
+REX_HOOK_RAW(__imp__NetDll_ioctlsocket) {
   NHL3ON3_ORIGINAL(__imp__NetDll_ioctlsocket);
   constexpr uint32_t kFionbio = 0x8004667E;
   constexpr uint32_t kFionread = 0x4004667F;
@@ -2052,7 +2002,7 @@ extern "C" REX_FUNC(__imp__NetDll_ioctlsocket) {
 }
 #endif
 
-extern "C" REX_FUNC(__imp__NetDll_shutdown) {
+REX_HOOK_RAW(__imp__NetDll_shutdown) {
   NHL3ON3_ORIGINAL(__imp__NetDll_shutdown);
   if (Online()) {
     REXLOG_INFO("[net] shutdown({:X}, {}) backtrace: {}", ctx.r4.u32, ctx.r5.u32,
@@ -2065,7 +2015,7 @@ NHL3ON3_SOCKET_TRACE(WSARecv)
 // The SDK reports a pending non-blocking connect/recv as 31; DirtySDK only
 // treats WSAEWOULDBLOCK (10035) and WSA_IO_PENDING (997) as "try again" and
 // closes the socket on anything else.
-extern "C" REX_FUNC(__imp__NetDll_WSAGetLastError) {
+REX_HOOK_RAW(__imp__NetDll_WSAGetLastError) {
   NHL3ON3_ORIGINAL(__imp__NetDll_WSAGetLastError);
   constexpr uint32_t kSdkWouldBlock = 31;
   original(ctx, base);
@@ -2087,7 +2037,7 @@ extern "C" REX_FUNC(__imp__NetDll_WSAGetLastError) {
   }
 }
 
-extern "C" REX_FUNC(__imp__NetDll_socket) {
+REX_HOOK_RAW(__imp__NetDll_socket) {
   NHL3ON3_TRACE("socket");
   NHL3ON3_ORIGINAL(__imp__NetDll_socket);
   const uint32_t af = ctx.r4.u32, type = ctx.r5.u32, proto = ctx.r6.u32;
@@ -2152,11 +2102,11 @@ std::string FourCC(uint32_t v) {
 
 }  // namespace
 
-extern "C" void __imp__sub_827623F0(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__sub_827623F0);
 
 // DirtySDK SockaddrCompare(a, b): CommUDP drops packets whose source does not
 // match the connection's peer address. Logs the first mismatches.
-extern "C" REX_FUNC(sub_827623F0) {
+REX_HOOK_RAW(sub_827623F0) {
   const uint32_t a = ctx.r3.u32, b = ctx.r4.u32;
   __imp__sub_827623F0(ctx, base);
   if (!Online() || ctx.r3.u32 == 0) {
@@ -2169,7 +2119,7 @@ extern "C" REX_FUNC(sub_827623F0) {
   auto hex = [&](uint32_t address) {
     std::string out;
     for (int i = 0; i < 16; ++i) {
-      out += fmt::format("{:02X}", base[address + i]);
+      out += std::format("{:02X}", base[address + i]);
     }
     return out;
   };
@@ -2177,14 +2127,14 @@ extern "C" REX_FUNC(sub_827623F0) {
               uint32_t(ctx.lr));
 }
 
-extern "C" void __imp__sub_82753958(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__sub_82753958);
 
 // DirtySDK send-address remap(out, in) -> sockaddr to use. It turns the
 // lobby's 127.0.0.1 into the online server's address, but also rewrites a
 // peer's address to the server's (127.0.0.1 with a local server), which sends
 // peer traffic to the server instead of the peer, so peers keep their own
 // address (real, virtual or another instance's loopback).
-extern "C" REX_FUNC(sub_82753958) {
+REX_HOOK_RAW(sub_82753958) {
   const uint32_t in = ctx.r4.u32;
   const uint32_t requested = in ? LoadBE32(base + in + 4) : 0;
   __imp__sub_82753958(ctx, base);
@@ -2202,11 +2152,11 @@ extern "C" REX_FUNC(sub_82753958) {
   }
 }
 
-extern "C" void __imp__sub_8275E0A8(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__sub_8275E0A8);
 
 // DirtySDK NetConnStatus(selector, data, buffer, size): logs each selector's
 // result whenever it changes.
-extern "C" REX_FUNC(sub_8275E0A8) {
+REX_HOOK_RAW(sub_8275E0A8) {
   const uint32_t selector = ctx.r3.u32, data = ctx.r4.u32;
   __imp__sub_8275E0A8(ctx, base);
   if (!Online()) {
@@ -2251,15 +2201,15 @@ constexpr uint32_t kIdle = 0x69646C65;  // 'idle'
 
 }  // namespace
 
-extern "C" void __imp__sub_82BC0410(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_82761188(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_82789C60(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_82788BE0(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_82788FD8(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__sub_82BC0410);
+REX_EXTERN(__imp__sub_82761188);
+REX_EXTERN(__imp__sub_82789C60);
+REX_EXTERN(__imp__sub_82788BE0);
+REX_EXTERN(__imp__sub_82788FD8);
 
 // LobbyMatchupGameModule update: search state and the flags that gate
 // EVENT_MATCHUP_SUCCESS (8815 own G changed, 8816 game joined).
-extern "C" REX_FUNC(sub_82BC0410) {
+REX_HOOK_RAW(sub_82BC0410) {
   const uint32_t module = ctx.r3.u32;
   __imp__sub_82BC0410(ctx, base);
   if (!Online()) {
@@ -2267,7 +2217,7 @@ extern "C" REX_FUNC(sub_82BC0410) {
   }
   const uint8_t* m = base + module;
   LogOnChange("matchup", module,
-              fmt::format("state {} saved G {} sub {} left {} gchg {} joined {}",
+              std::format("state {} saved G {} sub {} left {} gchg {} joined {}",
                           LoadBE32(m + 8796), int32_t(LoadBE32(m + 8808)), m[8813], m[8814],
                           m[8815], m[8816]));
 }
@@ -2277,34 +2227,34 @@ std::string SessionState(const uint8_t* base, uint32_t session) {
     return "no session";
   }
   const uint8_t* s = base + session;
-  return fmt::format("session {:08X} state {} overlapped {:08X} flags {:X} host {} done {}",
+  return std::format("session {:08X} state {} overlapped {:08X} flags {:X} host {} done {}",
                      session, LoadBE32(s + 112), LoadBE32(s + 100), LoadBE32(s + 164), s[1131],
                      s[1128]);
 }
 
 // ConnApi status; success also needs its 'idle' to be non-zero.
-extern "C" REX_FUNC(sub_82761188) {
+REX_HOOK_RAW(sub_82761188) {
   const uint32_t link = ctx.r3.u32, selector = ctx.r4.u32;
   __imp__sub_82761188(ctx, base);
   if (Online() && selector == kIdle) {
     LogOnChange("link idle", link,
-                fmt::format("{} ({})", int32_t(ctx.r3.u32),
+                std::format("{} ({})", int32_t(ctx.r3.u32),
                             SessionState(base, LoadBE32(base + link + 76))));
   }
 }
 
-extern "C" void __imp__sub_82768468(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__sub_82768468);
 int Nhl3on3GameConsoles();
 
 // XSession wrapper control(session, selector, value, ..., data). 'slot' sets the
 // public slot count that XSessionCreate/XSessionModify receive; the game asks
 // for 2, which leaves no room for a third console.
-extern "C" REX_FUNC(sub_82768468) {
+REX_HOOK_RAW(sub_82768468) {
   constexpr uint32_t kSlot = 0x736C6F74;  // 'slot'
   constexpr uint32_t kSflg = 0x73666C67;  // 'sflg'
-  if (ctx.r4.u32 == kSlot && REXCVAR_GET(team_play) >= 3 &&
-      ctx.r5.u32 < uint32_t(REXCVAR_GET(team_play))) {
-    ctx.r5.u64 = uint32_t(REXCVAR_GET(team_play));
+  if (ctx.r4.u32 == kSlot && NHL3_CFG(team_play) >= 3 &&
+      ctx.r5.u32 < uint32_t(NHL3_CFG(team_play))) {
+    ctx.r5.u64 = uint32_t(NHL3_CFG(team_play));
   }
   // Once a peer is in the lobby, quick match ORs 0x300 into these flags
   // (0x42E becomes 0x72E). A created session never does: its XSession stub
@@ -2324,13 +2274,13 @@ extern "C" REX_FUNC(sub_82768468) {
   }
 }
 
-extern "C" void __imp__sub_82761E08(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__sub_82761E08);
 
 // ConnApiCreate(game port, max clients, callback, user data, ...). The match's
 // ConnApi takes 2 clients (itself and one opponent); later lobby members are
 // dropped from its list and never connected.
-extern "C" REX_FUNC(sub_82761E08) {
-  const int32_t team = REXCVAR_GET(team_play);
+REX_HOOK_RAW(sub_82761E08) {
+  const int32_t team = NHL3_CFG(team_play);
   if (Online()) {
     REXLOG_INFO("[mm] ConnApiCreate(port {}, max clients {})", ctx.r3.u32, ctx.r4.u32);
   }
@@ -2351,13 +2301,13 @@ extern "C" REX_FUNC(sub_82761E08) {
 // game session's user pool, game setup and peer connection tables, and the
 // match ConnApi; a third console overruns them. Every reader raises it first.
 void ApplyTeamPlayConfig(PPCContext& caller, uint8_t* base) {
-  const int32_t team = REXCVAR_GET(team_play);
+  const int32_t team = NHL3_CFG(team_play);
   const uint32_t manager = LoadBE32(base + 0x83216B34);
   if (team < 3 || !manager) {
     return;
   }
   PPCFunc* get_config =
-      rex::runtime::ResolveIndirectFunction(LoadBE32(base + LoadBE32(base + manager) + 192));
+      rex::ppc::ResolveFunction(LoadBE32(base + LoadBE32(base + manager) + 192));
   if (!get_config) {
     return;
   }
@@ -2373,7 +2323,7 @@ void ApplyTeamPlayConfig(PPCContext& caller, uint8_t* base) {
 
 #define TEAM_PLAY_CONFIG_READER(name)                                  \
   extern "C" void __imp__##name(PPCContext& __restrict ctx, uint8_t* base); \
-  extern "C" REX_FUNC(name) {                                          \
+  REX_HOOK_RAW(name) {                                          \
     ApplyTeamPlayConfig(ctx, base);                                    \
     __imp__##name(ctx, base);                                          \
   }
@@ -2385,7 +2335,7 @@ TEAM_PLAY_CONFIG_READER(sub_82BC9840)  // peer connection manager
 TEAM_PLAY_CONFIG_READER(sub_82BDC148)  // game session (user pool)
 TEAM_PLAY_CONFIG_READER(sub_82BDC8D8)  // GameSetupConcrete constructor
 
-extern "C" void __imp__sub_82767968(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__sub_82767968);
 
 // XSession wrapper 'sess' request: (session, is host, session info text).
 // It refuses (-1) while the wrapper still holds a session handle (+100). A
@@ -2393,7 +2343,7 @@ extern "C" void __imp__sub_82767968(PPCContext& __restrict ctx, uint8_t* base);
 // when the host quit) or reset to idle (0) is never deleted, so its handle
 // stays and every later game this console hosts or joins fails to start.
 // The kernel keeps no session state, so a stale handle is just dropped.
-extern "C" REX_FUNC(sub_82767968) {
+REX_HOOK_RAW(sub_82767968) {
   const uint32_t session = ctx.r3.u32, host = ctx.r4.u32, info = ctx.r5.u32;
   if (Online() && session && LoadBE32(base + session + 100)) {
     const uint32_t state = LoadBE32(base + session + 112);
@@ -2413,7 +2363,7 @@ extern "C" REX_FUNC(sub_82767968) {
     std::string users;
     const uint32_t netconn = LoadBE32(base + 0x831BB5F4);
     for (int i = 0; netconn && i < 4; ++i) {
-      users += fmt::format(" [{} '{}' {:08X}{:08X}]", i, GuestText(base, netconn + 72 + 32 * i, 16),
+      users += std::format(" [{} '{}' {:08X}{:08X}]", i, GuestText(base, netconn + 72 + 32 * i, 16),
                            LoadBE32(base + netconn + 88 + 32 * i),
                            LoadBE32(base + netconn + 92 + 32 * i));
     }
@@ -2424,7 +2374,7 @@ extern "C" REX_FUNC(sub_82767968) {
 }
 
 // Lobby game manager status; 'idle' is its state (27768) == 0.
-extern "C" REX_FUNC(sub_82789C60) {
+REX_HOOK_RAW(sub_82789C60) {
   const uint32_t gm = ctx.r3.u32, selector = ctx.r4.u32;
   __imp__sub_82789C60(ctx, base);
   if (Online() && selector == kIdle) {
@@ -2434,7 +2384,7 @@ extern "C" REX_FUNC(sub_82789C60) {
 
 // Game manager: first sight of a game; hosts create the session, others join
 // the SESS the host published.
-extern "C" REX_FUNC(sub_82788BE0) {
+REX_HOOK_RAW(sub_82788BE0) {
   const uint32_t gm = ctx.r3.u32, info = ctx.r4.u32;
   __imp__sub_82788BE0(ctx, base);
   if (Online()) {
@@ -2445,18 +2395,18 @@ extern "C" REX_FUNC(sub_82788BE0) {
   }
 }
 
-extern "C" REX_FUNC(sub_82788FD8) {
+REX_HOOK_RAW(sub_82788FD8) {
   const uint32_t gm = ctx.r3.u32;
   __imp__sub_82788FD8(ctx, base);
   if (Online()) {
     LogOnChange("gm", gm,
-                fmt::format("state {} count {}", LoadBE32(base + gm + 27768),
+                std::format("state {} count {}", LoadBE32(base + gm + 27768),
                             LoadBE32(base + gm + 544)));
   }
 }
 
 // (user, title, text, button_count, buttons, active, flags, result, overlapped)
-extern "C" REX_FUNC(__imp__XamShowMessageBoxUIEx) {
+REX_HOOK_RAW(__imp__XamShowMessageBoxUIEx) {
   NHL3ON3_ORIGINAL(__imp__XamShowMessageBoxUIEx);
   if (Online()) {
     REXLOG_INFO("[net] XamShowMessageBoxUIEx title='{}' text='{}'",
@@ -2466,7 +2416,7 @@ extern "C" REX_FUNC(__imp__XamShowMessageBoxUIEx) {
 }
 
 // (app id, message id, buffer, buffer size, overlapped)
-extern "C" REX_FUNC(__imp__XMsgStartIORequestEx) {
+REX_HOOK_RAW(__imp__XMsgStartIORequestEx) {
   NHL3ON3_ORIGINAL(__imp__XMsgStartIORequestEx);
   const uint32_t app = ctx.r3.u32, message = ctx.r4.u32;
   original(ctx, base);
@@ -2477,7 +2427,7 @@ extern "C" REX_FUNC(__imp__XMsgStartIORequestEx) {
 }
 
 // (listener, match id, DWORD* id out, ULONG_PTR* param out); logs deliveries only.
-extern "C" REX_FUNC(__imp__XNotifyGetNext) {
+REX_HOOK_RAW(__imp__XNotifyGetNext) {
   NHL3ON3_ORIGINAL(__imp__XNotifyGetNext);
   const uint32_t id_ptr = ctx.r5.u32, param_ptr = ctx.r6.u32;
   original(ctx, base);
@@ -2492,7 +2442,7 @@ NHL3ON3_TRACE_PASSTHROUGH(XamSessionRefObjByHandle)
 NHL3ON3_TRACE_PASSTHROUGH(XamUserAreUsersFriends)
 // (title, user_index, xuid_count, xuids, ...). The SDK only has user 0's
 // profile, so extra local players read its settings.
-extern "C" REX_FUNC(__imp__XamUserReadProfileSettings) {
+REX_HOOK_RAW(__imp__XamUserReadProfileSettings) {
   NHL3ON3_ORIGINAL(__imp__XamUserReadProfileSettings);
   NHL3ON3_TRACE("XamUserReadProfileSettings");
   if (ctx.r4.u32 != 0 && ctx.r5.u32 == 0 && IsOnlineUser(ctx.r4.u32)) {
@@ -2530,7 +2480,7 @@ NHL3ON3_TRACE_PASSTHROUGH(NetDll_XNetQosListen)
 //  WSAEVENT, XNQOS** out): QoS probes of other consoles (cxna) and servers
 // (cina). The SDK's is a stub that never completes, and the lobby waits on
 // it, so every target is reported as reached with a good connection.
-extern "C" REX_FUNC(__imp__NetDll_XNetQosLookup) {
+REX_HOOK_RAW(__imp__NetDll_XNetQosLookup) {
   NHL3ON3_TRACE("XNetQosLookup");
   NHL3ON3_ORIGINAL(__imp__NetDll_XNetQosLookup);
   if (!Online()) {
@@ -2545,7 +2495,7 @@ extern "C" REX_FUNC(__imp__NetDll_XNetQosLookup) {
   if (out) {
     const uint32_t entries = std::max<uint32_t>(targets, 1);
     const uint32_t size = uint32_t(offsetof(XnQos, info) + sizeof(XnQosInfo) * entries);
-    const uint32_t guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(size);
+    const uint32_t guest = nhl3on3::AllocGuestBuffer(size);
     std::memset(base + guest, 0, size);
     auto* qos = reinterpret_cast<XnQos*>(base + guest);
     StoreBE32(qos->count, targets);

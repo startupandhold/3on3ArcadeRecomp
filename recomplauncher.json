@@ -1,0 +1,161 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "3 on 3 NHL Arcade",
+  "repo": "startupandhold/3on3ArcadeRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of 3 on 3 NHL Arcade (Xbox Live Arcade, title ID 58410975): the package file, or an unpacked folder with default.xex.",
+      "help": "The package is a single file with a 40-character hexadecimal name, from Content/0000000000000000/58410975/000D0000/.",
+      "formats": [{ "type": "file" }, { "type": "folder" }],
+      "check": { "ids": ["58410975"] },
+      "into": "game"
+    }
+  ],
+  "start": {
+    "program": ["nhl3on3.exe", "nhl3on3"],
+    "args": ["--app.root={data}"],
+    "opens": "game"
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [{ "path": "{data}/nhl3on3.toml" }],
+      "new": {
+        "fullscreen": "true",
+        "vsync": "true",
+        "skip_intro": "true"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "group": "Display",
+      "choices": [
+        { "label": "On", "set": { "fullscreen": "true" } },
+        { "label": "Off", "set": { "fullscreen": "false" } }
+      ],
+      "defaults": { "fullscreen": "true" }
+    },
+    {
+      "id": "resolution",
+      "label": "Internal resolution",
+      "group": "Graphics",
+      "help": "720p is the console's own. 1440p and 2160p need a faster GPU.",
+      "choices": [
+        { "label": "720p", "set": { "render_quality": "\"\"" } },
+        { "label": "1440p", "set": { "render_quality": "\"2x\"" } },
+        { "label": "2160p", "set": { "render_quality": "\"3x\"" } }
+      ],
+      "defaults": { "render_quality": "\"\"" }
+    },
+    {
+      "id": "msaa",
+      "label": "Native 2x MSAA",
+      "group": "Graphics",
+      "choices": [
+        { "label": "On", "set": { "native_2x_msaa": "true" } },
+        { "label": "Off", "set": { "native_2x_msaa": "false" } }
+      ],
+      "defaults": { "native_2x_msaa": "true" }
+    },
+    {
+      "id": "native_renderer",
+      "label": "Direct renderer",
+      "group": "Graphics",
+      "help": "Experimental. Draws with the native renderer instead of the SDK's Xenos emulation. Needs a restart.",
+      "choices": [
+        { "label": "Off", "set": { "native_renderer": "false" } },
+        { "label": "On", "set": { "native_renderer": "true" } }
+      ],
+      "defaults": { "native_renderer": "false" }
+    },
+    {
+      "id": "filtering",
+      "label": "Anisotropic filtering",
+      "group": "Graphics",
+      "choices": [
+        { "label": "Game default", "set": { "anisotropic_override": "-1" } },
+        { "label": "Off", "set": { "anisotropic_override": "0" } },
+        { "label": "4x", "set": { "anisotropic_override": "3" } },
+        { "label": "8x", "set": { "anisotropic_override": "4" } },
+        { "label": "16x", "set": { "anisotropic_override": "5" } }
+      ],
+      "defaults": { "anisotropic_override": "3" }
+    },
+    {
+      "id": "fps",
+      "label": "Frame rate cap",
+      "group": "Display",
+      "help": "60 is stock. Matches run at half the cap or less.",
+      "choices": [
+        { "label": "60", "set": { "fps_cap": "\"60\"" } },
+        { "label": "90", "set": { "fps_cap": "\"90\"" } },
+        { "label": "120", "set": { "fps_cap": "\"120\"" } },
+        { "label": "Unlocked", "set": { "fps_cap": "\"unlocked\"" } }
+      ],
+      "defaults": { "fps_cap": "\"60\"" }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "group": "Display",
+      "choices": [
+        { "label": "On", "set": { "vsync": "true" } },
+        { "label": "Off", "set": { "vsync": "false" } }
+      ],
+      "defaults": { "vsync": "true" }
+    },
+    {
+      "id": "intro",
+      "label": "Intro movie",
+      "group": "Game",
+      "choices": [
+        { "label": "Skip", "set": { "skip_intro": "true" } },
+        { "label": "Show", "set": { "skip_intro": "false" } }
+      ],
+      "defaults": { "skip_intro": "true" }
+    },
+    {
+      "id": "online",
+      "label": "Online play",
+      "group": "Online",
+      "choices": [
+        { "label": "Off", "set": { "online": "false" } },
+        { "label": "On", "set": { "online": "true" } }
+      ],
+      "defaults": { "online": "false" }
+    }
+  ],
+  "saves": ["{data}/user", "{data}/nhl3on3.toml"],
+  "folders": {
+    "game": [{ "path": "{install}/game" }],
+    "saves": [{ "path": "{data}/user" }],
+    "logs": [{ "path": "{data}/logs" }]
+  },
+  "actions": [
+    { "id": "saves", "label": "Saves", "help": "Your saves and shader cache.", "open": "saves" },
+    { "id": "logs", "label": "Logs", "help": "Include these when you report a problem.", "open": "logs" }
+  ],
+  "system": {
+    "windows": { "version": "10" },
+    "linux": {
+      "glibc": "2.38",
+      "minimum": {
+        "os": "a 2023-or-newer distribution (glibc 2.38 and libstdc++ from GCC 13: Ubuntu 24.04, Debian 13, Fedora 39, Arch, or newer), or Steam Deck with SteamOS 3.6 or newer",
+        "gpu": "a Vulkan driver (Mesa or the NVIDIA driver)"
+      }
+    },
+    "minimum": {
+      "os": "Windows 10 or 11, 64-bit Linux from 2023 or newer, or Steam Deck (SteamOS 3.6 or newer)",
+      "cpu": "A 64-bit CPU with AVX2: Intel Haswell (2013) / AMD Ryzen or newer.",
+      "cpu_features": ["avx2"],
+      "gpu": "A GPU with Direct3D 12 support on Windows, or a Vulkan driver on Linux and Steam Deck"
+    },
+    "notes": "A controller is recommended (anything SDL supports: Xbox, PlayStation, Switch Pro, Steam Deck, and more)."
+  }
+}

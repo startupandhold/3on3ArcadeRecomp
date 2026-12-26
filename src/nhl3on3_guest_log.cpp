@@ -12,32 +12,26 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <format>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 
-#include <fmt/format.h>
+#include <rex/kernel/memory_view.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
-#include <rex/system/xmemory.h>
+#include "nhl3on3_config.h"
+#include "nhl3on3_guest.h"
+
+using nhl3on3::GuestBase;
 
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
 #endif
-
-REXCVAR_DEFINE_BOOL(guest_log, false, "NHL3on3/Debug",
-                    "Log the game's built-in debug messages (online/login diagnostics)");
-
-REXCVAR_DEFINE_STRING(guest_log_backtrace, "Disconnecting from Lobby", "NHL3on3/Debug",
-                      "Log the guest call stack for game messages containing this text ('|' separates alternatives)");
 
 namespace {
 
@@ -55,11 +49,8 @@ bool Readable(uint32_t address) {
   if (address < 0x10000) {
     return false;
   }
-  auto* memory = REX_KERNEL_MEMORY();
-  auto* heap = memory ? memory->LookupHeap(address) : nullptr;
-  uint32_t protect = 0;
-  return heap && heap->QueryProtect(address, &protect) &&
-         (protect & rex::memory::kMemoryProtectRead);
+  auto* memory = nhl3on3::GuestMemory();
+  return memory && memory->GetView().TryTranslateVirtual<const uint8_t*>(address);
 }
 
 // Returns the string at a guest address if it looks like text. Format strings
@@ -121,7 +112,7 @@ std::string Format(const uint8_t* base, const std::string& fmt, const uint64_t* 
       case 's': {
         uint32_t ptr = uint32_t(take());
         std::string s;
-        out += ReadText(base, ptr, s, 0, false) ? s : fmt::format("<{:08X}>", ptr);
+        out += ReadText(base, ptr, s, 0, false) ? s : std::format("<{:08X}>", ptr);
         break;
       }
       case 'c':
@@ -185,7 +176,7 @@ uint32_t LoadGuest32(const uint8_t* base, uint32_t address) {
 // LR. Every other frame starts with the back chain, with the saved LR 8 bytes
 // below the caller's stack pointer.
 std::string Backtrace(const PPCContext& ctx, const uint8_t* base) {
-  std::string out = fmt::format("{:08X}", uint32_t(ctx.lr));
+  std::string out = std::format("{:08X}", uint32_t(ctx.lr));
   uint32_t sp = ctx.r1.u32;
   for (int depth = 0; depth < 16; ++depth) {
     if (!Readable(sp)) {
@@ -199,14 +190,14 @@ std::string Backtrace(const PPCContext& ctx, const uint8_t* base) {
     if (!InImage(lr)) {
       break;
     }
-    out += fmt::format(" <- {:08X}", lr);
+    out += std::format(" <- {:08X}", lr);
     sp = caller_sp;
   }
   return out;
 }
 
 void LogGuestMessage(const char* source, PPCContext& ctx, uint8_t* base) {
-  if (!REXCVAR_GET(guest_log)) {
+  if (!NHL3_CFG(guest_log)) {
     return;
   }
   const uint64_t regs[8] = {ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64,
@@ -243,7 +234,7 @@ void LogGuestMessage(const char* source, PPCContext& ctx, uint8_t* base) {
   REXLOG_INFO("[{}] {}", source, line);
 
   // Each distinct call stack is logged once, so per-frame messages can be traced.
-  const std::string triggers = REXCVAR_GET(guest_log_backtrace);
+  const std::string triggers = NHL3_CFG(guest_log_backtrace);
   bool matched = false;
   for (size_t start = 0; !matched && start <= triggers.size();) {
     const size_t end = std::min(triggers.find('|', start), triggers.size());
@@ -258,11 +249,6 @@ void LogGuestMessage(const char* source, PPCContext& ctx, uint8_t* base) {
       REXLOG_INFO("[{}]   backtrace: {}", source, trace);
     }
   }
-}
-
-const uint8_t* GuestBase() {
-  auto* memory = REX_KERNEL_MEMORY();
-  return memory ? memory->virtual_membase() : nullptr;
 }
 
 std::string FourCC(uint32_t value) {
@@ -295,30 +281,31 @@ std::string Nhl3on3GuestBacktrace(const PPCContext& ctx, const uint8_t* base) {
   return Backtrace(ctx, base);
 }
 
-void Nhl3on3LobbyReplyHook(PPCRegister& r1, PPCRegister& r31) {
+// A hook's ctx.r1 sits a red zone below the guest's sp.
+void Nhl3on3LobbyReplyHook(PPCContext& ctx, PPCRegister& r31) {
   const uint8_t* base = GuestBase();
-  if (!REXCVAR_GET(guest_log) || !base) {
+  if (!NHL3_CFG(guest_log) || !base) {
     return;
   }
-  const uint32_t sp = r1.u32;
+  const uint32_t sp = ctx.r1.u32 + rex::ppc::kRedZone;
   REXLOG_INFO("[lobby] reply {} status {:08X} state {} persona '{}' body '{}'",
               FourCC(LoadGuest32(base, sp + 84)), LoadGuest32(base, sp + 88),
               LoadGuest32(base, r31.u32 + 6904), LobbyPersona(base, r31.u32),
               LobbyBody(base, LoadGuest32(base, sp + 80)));
 }
 
-void Nhl3on3LobbyReplyClaimedHook(PPCRegister& r1, PPCRegister& r3) {
+void Nhl3on3LobbyReplyClaimedHook(PPCContext& ctx, PPCRegister& r3) {
   const uint8_t* base = GuestBase();
-  if (!REXCVAR_GET(guest_log) || !base || r3.u32 == 0) {
+  if (!NHL3_CFG(guest_log) || !base || r3.u32 == 0) {
     return;
   }
   REXLOG_INFO("[lobby]   reply {} claimed by a pending request ({:X})",
-              FourCC(LoadGuest32(base, r1.u32 + 84)), r3.u32);
+              FourCC(LoadGuest32(base, ctx.r1.u32 + rex::ppc::kRedZone + 84)), r3.u32);
 }
 
 void Nhl3on3LobbyPersonaHook(PPCRegister& r31) {
   const uint8_t* base = GuestBase();
-  if (!REXCVAR_GET(guest_log) || !base) {
+  if (!NHL3_CFG(guest_log) || !base) {
     return;
   }
   REXLOG_INFO("[lobby]   pers stored persona '{}'", LobbyPersona(base, r31.u32));
@@ -326,7 +313,7 @@ void Nhl3on3LobbyPersonaHook(PPCRegister& r31) {
 
 void Nhl3on3LobbyLognHook(PPCRegister& r31) {
   const uint8_t* base = GuestBase();
-  if (!REXCVAR_GET(guest_log) || !base) {
+  if (!NHL3_CFG(guest_log) || !base) {
     return;
   }
   static std::mutex mutex;
@@ -340,11 +327,11 @@ void Nhl3on3LobbyLognHook(PPCRegister& r31) {
   }
 }
 
-extern "C" REX_FUNC(sub_82830A88) {
+REX_HOOK_RAW(sub_82830A88) {
   LogGuestMessage("game", ctx, base);
 }
 
-extern "C" REX_FUNC(sub_82CC2940) {
+REX_HOOK_RAW(sub_82CC2940) {
   LogGuestMessage("dirtysdk", ctx, base);
 }
 
@@ -359,7 +346,8 @@ LONG CALLBACK GuestCrashReporter(EXCEPTION_POINTERS* info) {
   if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) {
     return EXCEPTION_CONTINUE_SEARCH;
   }
-  const uint8_t* base = GuestBase();
+  const auto bound = rex::ppc::GetBoundThread();
+  const uint8_t* base = bound.base;
   const auto host = uintptr_t(record->ExceptionInformation[1]);
   if (!base || host < uintptr_t(base) || host - uintptr_t(base) > 0xFFFFFFFFull) {
     return EXCEPTION_CONTINUE_SEARCH;
@@ -368,14 +356,13 @@ LONG CALLBACK GuestCrashReporter(EXCEPTION_POINTERS* info) {
   if ((guest >= 0x7F000000 && guest < 0x80000000) || guest >= 0xA0000000) {
     return EXCEPTION_CONTINUE_SEARCH;
   }
-  auto* ts = rex::runtime::ThreadState::Get();
   static std::atomic<int> reports{0};
-  if (!ts || !ts->context() || reports.fetch_add(1) >= 4) {
+  if (!bound.ctx || reports.fetch_add(1) >= 4) {
     return EXCEPTION_CONTINUE_SEARCH;
   }
 
   const DWORD64 rip = info->ContextRecord->Rip;
-  std::string function = fmt::format("host {:X}", rip);
+  std::string function = std::format("host {:X}", rip);
   static std::once_flag sym_once;
   std::call_once(sym_once, [] {
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
@@ -387,13 +374,13 @@ LONG CALLBACK GuestCrashReporter(EXCEPTION_POINTERS* info) {
   symbol->MaxNameLen = 255;
   DWORD64 displacement = 0;
   if (SymFromAddr(GetCurrentProcess(), rip, &displacement, symbol)) {
-    function = fmt::format("{}+0x{:X}", symbol->Name, displacement);
+    function = std::format("{}+0x{:X}", symbol->Name, displacement);
   }
 
-  const PPCContext& ctx = *ts->context();
+  const PPCContext& ctx = *bound.ctx;
   REXLOG_INFO("[crash] guest {} of {:08X} in {} (guest thread {:X})",
               record->ExceptionInformation[0] ? "write" : "read", guest, function,
-              ts->thread_id());
+              GetCurrentThreadId());
   REXLOG_INFO("[crash]   r1 {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r29 {:08X} r30 {:08X} r31 {:08X}",
               ctx.r1.u32, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r29.u32, ctx.r30.u32,
               ctx.r31.u32);

@@ -10,30 +10,13 @@
 #include <unordered_map>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/logging/api.h>
-#include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
+#include <rex/ppc/midasm.h>
 
 #include "nhl3on3_chat_keyboard.h"
-
-REXCVAR_DEFINE_BOOL(skip_intro, true, "NHL3on3/General",
-                    "Skip the EA Sports Freestyle intro movie at boot");
-
-REXCVAR_DECLARE(int32_t, team_play);
-
-REXCVAR_DEFINE_STRING(menu_renames, "XBOX LIVE=ONLINE MULTIPLAYER", "NHL3on3/General",
-                      "Front-end text replacements, 'OLD=NEW' pairs separated by ';'. "
-                      "Matches whole localized strings exactly (they are upper case)");
-
-REXCVAR_DEFINE_BOOL(log_ui_text, false, "NHL3on3/General",
-                    "Log every string the front end localizes (to find text for menu_renames)");
-
-REXCVAR_DEFINE_BOOL(log_ui_trace, true, "NHL3on3/General",
-                    "Log the front-end scripts' trace() output");
+#include "nhl3on3_config.h"
+#include "nhl3on3_guest.h"
 
 namespace {
 
@@ -83,7 +66,7 @@ void Parse(Renames& r, const std::string& spec) {
   }
   // With team play on, the unranked quick match is the team play queue (an
   // open game that others join until everyone is ready; ranked stays 1v1).
-  if (REXCVAR_GET(team_play) >= 3) {
+  if (NHL3_CFG(team_play) >= 3) {
     r.text.emplace("UNRANKED VERSUS PLAY", "ONLINE TEAM PLAY");
   }
   // The online menu's PLAY A FRIEND item opens the lobby rooms (see
@@ -95,10 +78,10 @@ void Parse(Renames& r, const std::string& spec) {
 
 // Returns the guest address of the replacement for `text`, or 0. Trailing
 // line breaks (some menu items end in one) are matched loosely and kept.
-uint32_t FindReplacement(rex::memory::Memory* memory, const std::string& text) {
+uint32_t FindReplacement(const std::string& text) {
   Renames& r = GetRenames();
   std::lock_guard lock(r.mutex);
-  const std::string spec = REXCVAR_GET(menu_renames);
+  const std::string spec = NHL3_CFG(menu_renames);
   if (spec != r.source) {
     Parse(r, spec);
   }
@@ -111,11 +94,7 @@ uint32_t FindReplacement(rex::memory::Memory* memory, const std::string& text) {
   const std::string replacement = it->second + text.substr(trimmed);
   auto& address = r.guest[replacement];
   if (!address) {
-    const uint32_t size = uint32_t(replacement.size() + 1);
-    address = memory->SystemHeapAlloc(size);
-    if (address) {
-      std::memcpy(memory->TranslateVirtual(address), replacement.c_str(), size);
-    }
+    address = nhl3on3::AllocGuestString(replacement.c_str(), uint32_t(replacement.size() + 1));
   }
   return address;
 }
@@ -124,24 +103,23 @@ uint32_t FindReplacement(rex::memory::Memory* memory, const std::string& text) {
 thread_local std::vector<std::pair<uint32_t, uint32_t>> t_swapped;
 
 void AfterLookup(uint32_t sp) {
-  auto* memory = REX_KERNEL_MEMORY();
-  if (!memory) {
+  uint8_t* base = nhl3on3::GuestBase();
+  if (!base) {
     return;
   }
-  uint8_t* base = memory->virtual_membase();
   const uint32_t field = sp + kResultOffset + kDataOffset;
   const uint32_t data = Load32(base, field);
   if (!data) {
     return;
   }
   const std::string text(reinterpret_cast<const char*>(base + data));
-  if (REXCVAR_GET(log_ui_text)) {
+  if (NHL3_CFG(log_ui_text)) {
     REXLOG_INFO("[ui] localized '{}'", text);
   }
-  if (const uint32_t replacement = FindReplacement(memory, text)) {
+  if (const uint32_t replacement = FindReplacement(text)) {
     t_swapped.emplace_back(sp, data);
     Store32(base, field, replacement);
-    if (REXCVAR_GET(log_ui_text)) {
+    if (NHL3_CFG(log_ui_text)) {
       REXLOG_INFO("[ui]   -> '{}'", reinterpret_cast<const char*>(base + replacement));
     }
   }
@@ -153,10 +131,8 @@ void AfterConvert(uint32_t sp) {
   if (t_swapped.empty() || t_swapped.back().first != sp) {
     return;
   }
-  auto* memory = REX_KERNEL_MEMORY();
-  if (memory) {
-    Store32(memory->virtual_membase(), sp + kResultOffset + kDataOffset,
-            t_swapped.back().second);
+  if (uint8_t* base = nhl3on3::GuestBase()) {
+    Store32(base, sp + kResultOffset + kDataOffset, t_swapped.back().second);
   }
   t_swapped.pop_back();
 }
@@ -180,11 +156,11 @@ void Nhl3on3MovieStateHook(PPCRegister& r3) {
   if (playing_since == Clock::time_point{}) {
     playing_since = now;
   }
-  if (REXCVAR_GET(skip_intro) && now - playing_since < std::chrono::milliseconds(250)) {
+  if (NHL3_CFG(skip_intro) && now - playing_since < std::chrono::milliseconds(250)) {
     return;
   }
   handled.store(true, std::memory_order_relaxed);
-  if (REXCVAR_GET(skip_intro)) {
+  if (NHL3_CFG(skip_intro)) {
     REXLOG_INFO("Intro movie skipped");
     r3.u64 = 4;
   }
@@ -194,11 +170,11 @@ void Nhl3on3MovieStateHook(PPCRegister& r3) {
 // patch_pimp_full_nhl in tools/ui_mod.py). Stock, it returns to the dashboard
 // through XamLoaderLaunchTitle, which only stops the title and leaves the
 // window open; exit the process the way closing the window does.
-extern "C" REX_FUNC(sub_829CBE38) {
+REX_HOOK_RAW(sub_829CBE38) {
   (void)ctx;
   (void)base;
   REXLOG_INFO("Quit game selected; exiting.");
-  rex::FlushLogging();
+  rex::log::Flush();
   std::_Exit(0);
 }
 
@@ -211,15 +187,15 @@ namespace {
 thread_local bool g_in_ui_trace = false;
 }
 
-extern "C" REX_FUNC(__imp__sub_82C11FD8);
-extern "C" REX_FUNC(sub_82C11FD8) {
+REX_EXTERN(__imp__sub_82C11FD8);
+REX_HOOK_RAW(sub_82C11FD8) {
   g_in_ui_trace = true;
   __imp__sub_82C11FD8(ctx, base);
   g_in_ui_trace = false;
 }
 
-extern "C" REX_FUNC(__imp__sub_82C00AA0);
-extern "C" REX_FUNC(sub_82C00AA0) {
+REX_EXTERN(__imp__sub_82C00AA0);
+REX_HOOK_RAW(sub_82C00AA0) {
   __imp__sub_82C00AA0(ctx, base);
   if (!g_in_ui_trace) {
     return;
@@ -233,16 +209,17 @@ extern "C" REX_FUNC(sub_82C00AA0) {
     const char* chars = reinterpret_cast<const char*>(base + object + 8);
     const std::string_view text(chars, strnlen(chars, 512));
     nhl3on3::chat_keyboard::NoteUiTrace(text);
-    if (REXCVAR_GET(log_ui_trace)) {
+    if (NHL3_CFG(log_ui_trace)) {
       REXLOG_INFO("[ui] trace: {}", text);
     }
   }
 }
 
-void Nhl3on3LocalizeLookupHook(PPCRegister& r1) {
-  AfterLookup(r1.u32);
+// A hook's ctx.r1 sits a red zone below the guest's sp.
+void Nhl3on3LocalizeLookupHook(PPCContext& ctx) {
+  AfterLookup(ctx.r1.u32 + rex::ppc::kRedZone);
 }
 
-void Nhl3on3LocalizeConvertHook(PPCRegister& r1) {
-  AfterConvert(r1.u32);
+void Nhl3on3LocalizeConvertHook(PPCContext& ctx) {
+  AfterConvert(ctx.r1.u32 + rex::ppc::kRedZone);
 }

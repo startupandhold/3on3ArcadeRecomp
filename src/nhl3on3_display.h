@@ -2,11 +2,15 @@
 
 #include <cstdint>
 
+#include <rex/utility.h>
+
 namespace nhl3on3 {
 
-// Applies aspect_ratio / render_quality to the SDK's video mode and draw-scale
-// cvars. Must run before the guest first queries the video mode.
-void ConfigureDisplay();
+// Applies fps_cap / render_quality / aspect_ratio to the SDK's video, frame
+// pacing and draw-scale settings, now and whenever one of them changes. Keep
+// the guard for as long as they should follow. Call while the app configures:
+// the SDK's start-up settings close once the modules initialize.
+rex::ScopeGuard ConfigureDisplay();
 
 // Output aspect when it isn't 16:9 (ultrawide or portrait), else 0.
 float UltrawideAspect();

@@ -21,7 +21,9 @@
 // frames. See server/PROTOCOL_V2.md.
 
 #include "nhl3on3_lockstep_relay.h"
+#include "nhl3on3_config.h"
 
+#include <format>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -43,29 +45,13 @@
 #include <unistd.h>
 #endif
 
-#include <fmt/format.h>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ppc/func.h>
-
-REXCVAR_DECLARE(int32_t, team_play);
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
 
 // The match module's stream receive callback (stream, ?, ?, data, length):
 // takes "gamedata" + u8 type + payload and posts it to the game.
-extern "C" REX_FUNC(sub_82515070);
-
-REXCVAR_DEFINE_INT32(lockstep_lead, 0, "NHL3on3/Online",
-                     "Client inputs sent ahead of the frames played in a relayed match "
-                     "(each is one input period of delay); 0 = from the measured turnaround");
-
-REXCVAR_DEFINE_BOOL(relay_timing, false, "NHL3on3/Online",
-                    "Log relayed match timing every 600 frames: how long the local "
-                    "input takes to be built into a frame and then played");
-
-REXCVAR_DEFINE_BOOL(lockstep_relay, true, "NHL3on3/Online",
-                    "Carry a 3+ console match's lockstep input through the host "
-                    "(needs --team_play)");
+REX_EXTERN(sub_82515070);
 
 uint32_t Nhl3on3LocalIp();
 std::vector<uint32_t> Nhl3on3GamePeers();
@@ -272,14 +258,14 @@ double Ms(Clock::duration d) {
 }
 
 void TimeFrameReady(uint32_t frame) {
-  if (REXCVAR_GET(relay_timing)) {
+  if (NHL3_CFG(relay_timing)) {
     g_timing.built[frame % kTimingSlots] = Clock::now();
   }
 }
 
 // frame: 1-based number of the frame just played; backlog: frames still ready.
 void TimeFramePlayed(uint32_t frame, uint32_t backlog) {
-  if (!REXCVAR_GET(relay_timing)) {
+  if (!NHL3_CFG(relay_timing)) {
     return;
   }
   Timing& t = g_timing;
@@ -313,7 +299,7 @@ void TimeFramePlayed(uint32_t frame, uint32_t backlog) {
 }
 
 void TimeEmptyQuery() {
-  if (!REXCVAR_GET(relay_timing)) {
+  if (!NHL3_CFG(relay_timing)) {
     return;
   }
   Timing& t = g_timing;
@@ -328,7 +314,7 @@ void TimeEmptyQuery() {
 }
 
 std::string FormatIp(uint32_t ip) {
-  return fmt::format("{}.{}.{}.{}", ip >> 24, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
+  return std::format("{}.{}.{}.{}", ip >> 24, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
 }
 
 uint32_t Load32(const uint8_t* p) {
@@ -471,7 +457,7 @@ uint32_t FramesEnd() {
 }
 
 std::string FormatAddr(const sockaddr_in& addr) {
-  return fmt::format("{}:{}", FormatIp(ntohl(addr.sin_addr.s_addr)), ntohs(addr.sin_port));
+  return std::format("{}:{}", FormatIp(ntohl(addr.sin_addr.s_addr)), ntohs(addr.sin_port));
 }
 
 bool SameAddr(const sockaddr_in& a, const sockaddr_in& b) {
@@ -756,8 +742,8 @@ void CompareCheckpoint(const Checkpoint& cp) {
   r.desync_logged = true;
   std::string list;
   for (uint32_t s = 0; s < cp.hashes.size(); ++s) {
-    list += fmt::format("{}{}:{}", list.empty() ? "" : " ", s,
-                        cp.hashes[s] ? fmt::format("{:08X}", *cp.hashes[s]) : "-");
+    list += std::format("{}{}:{}", list.empty() ? "" : " ", s,
+                        cp.hashes[s] ? std::format("{:08X}", *cp.hashes[s]) : "-");
   }
   REXLOG_ERROR("[relay] DESYNC: slots played different frames by frame {} (hashes {}); the "
                "hash covers the relayed inputs, not the game state",
@@ -810,7 +796,7 @@ void HandleHash(Reader& rd, uint8_t slot, const sockaddr_in& from, Clock::time_p
 // turnaround plus twice its deviation.
 void UpdateLead(Clock::time_point now) {
   Relay& r = g_relay;
-  uint32_t lead = uint32_t(std::max(REXCVAR_GET(lockstep_lead), 0));
+  uint32_t lead = uint32_t(std::max(NHL3_CFG(lockstep_lead), 0));
   const bool fixed = lead != 0;
   if (!fixed && r.rate_ms && r.turnaround_ms > 0) {
     const double needed =
@@ -1189,7 +1175,7 @@ void NoteStall(Clock::time_point now) {
       REXLOG_WARN("[relay] waiting on slot {} (local input) for {:.0f} ms", s, stalled);
     } else {
       REXLOG_WARN("[relay] waiting on slot {} for {:.0f} ms (last packet {})", s, stalled,
-                  c.known ? fmt::format("{:.0f} ms ago", Ms(now - c.last_heard)) : "never");
+                  c.known ? std::format("{:.0f} ms ago", Ms(now - c.last_heard)) : "never");
     }
   }
 }
@@ -1209,7 +1195,7 @@ void EndStall(Clock::time_point now) {
 }
 
 bool Enabled() {
-  return REXCVAR_GET(lockstep_relay) && REXCVAR_GET(team_play) >= 3;
+  return NHL3_CFG(lockstep_relay) && NHL3_CFG(team_play) >= 3;
 }
 
 }  // namespace
@@ -1298,7 +1284,7 @@ int32_t SendInput(const uint8_t* base, uint32_t dist, uint8_t type, uint32_t dat
   }
   ++r.inputs_sent;
   const auto now = Clock::now();
-  if (REXCVAR_GET(relay_timing)) {
+  if (NHL3_CFG(relay_timing)) {
     g_timing.sent[r.inputs_sent % kTimingSlots] = now;
   }
   const auto rate = std::chrono::milliseconds(r.rate_ms);

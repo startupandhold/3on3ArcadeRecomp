@@ -7,13 +7,12 @@
 #include <atomic>
 #include <cstdint>
 
-#include <rex/logging.h>
-#include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
 
 #define NHL3ON3_SAVE_HOOK(addr, limit)                                                    \
-  extern "C" void __imp__sub_##addr(PPCContext& __restrict ctx, uint8_t* base);           \
-  extern "C" REX_FUNC(sub_##addr) {                                                       \
+  REX_EXTERN(__imp__sub_##addr);                                                          \
+  REX_HOOK_RAW(sub_##addr) {                                                              \
     static std::atomic<int> calls{0};                                                     \
     const int n = calls++;                                                                \
     const uint32_t r3 = ctx.r3.u32, r4 = ctx.r4.u32, r5 = ctx.r5.u32;                     \

@@ -12,36 +12,24 @@
 
 #include "nhl3on3_settings.h"
 
-#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
-#include <fstream>
+#include <format>
 #include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <vector>
 
-#include <fmt/format.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
+#include <rex/settings_registry.h>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
-
-REXCVAR_DEFINE_STRING(game_settings, "", "NHL3on3/General",
-                      "In-game options kept between sessions, as setting id=value pairs "
-                      "separated by ','. Written by the game when an option is changed in "
-                      "its menus; empty the line to go back to the game's defaults");
-
-REXCVAR_DEFINE_BOOL(restore_game_settings, true, "NHL3on3/General",
-                    "Apply game_settings at startup and record option changes into it");
+#include "nhl3on3_config.h"
 
 namespace {
 
-constexpr std::string_view kKey = "game_settings";
 // Return address of the setter call in the adapter's "field changed" handler
 // (sub_8258B668), i.e. a change the player made in a menu.
 constexpr uint32_t kMenuChange = 0x8258B724;
@@ -87,7 +75,7 @@ std::string Format(const std::map<uint32_t, int32_t>& settings) {
     if (!out.empty()) {
       out += ',';
     }
-    out += fmt::format("{}={}", id, value);
+    out += std::format("{}={}", id, value);
   }
   return out;
 }
@@ -96,63 +84,18 @@ std::string Format(const std::map<uint32_t, int32_t>& settings) {
 void LoadOnce() {
   if (!g_loaded) {
     g_loaded = true;
-    g_saved = Parse(REXCVAR_GET(game_settings));
+    g_saved = Parse(NHL3_CFG(game_settings));
   }
 }
 
-// Replaces (or appends) the game_settings line, leaving the rest of the file
-// as the launcher and the player wrote it. Caller holds g_mutex.
-void WriteConfig(const std::string& value) {
+// Writes the settings the player changed, game_settings included, to the config
+// file. Caller holds g_mutex.
+void WriteConfig() {
   if (g_config_path.empty()) {
     return;
   }
-  std::vector<std::string> lines;
-  bool crlf = false, replaced = false;
-  const std::string line = fmt::format("{} = \"{}\"", kKey, value);
-  if (std::ifstream in(g_config_path, std::ios::binary); in) {
-    for (std::string l; std::getline(in, l);) {
-      crlf = crlf || (!l.empty() && l.back() == '\r');
-      const size_t start = l.find_first_not_of(" \t");
-      std::string_view rest =
-          start == std::string::npos ? std::string_view{} : std::string_view(l).substr(start);
-      if (rest.starts_with(kKey)) {
-        rest.remove_prefix(kKey.size());
-        const size_t eq = rest.find_first_not_of(" \t");
-        if (eq != std::string_view::npos && rest[eq] == '=') {
-          if (!replaced) {
-            lines.push_back(line);
-            replaced = true;
-          }
-          continue;
-        }
-      }
-      if (!l.empty() && l.back() == '\r') {
-        l.pop_back();
-      }
-      lines.push_back(std::move(l));
-    }
-  }
-  if (!replaced) {
-    while (!lines.empty() && lines.back().empty()) {
-      lines.pop_back();
-    }
-    lines.push_back(line);
-  }
-  const auto temp = std::filesystem::path(g_config_path).concat(".tmp");
-  {
-    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      REXLOG_WARN("[settings] could not write {}", temp.string());
-      return;
-    }
-    for (const auto& l : lines) {
-      out << l << (crlf ? "\r\n" : "\n");
-    }
-  }
-  std::error_code ec;
-  std::filesystem::rename(temp, g_config_path, ec);
-  if (ec) {
-    REXLOG_WARN("[settings] could not replace {}: {}", g_config_path.string(), ec.message());
+  if (auto saved = rex::GetSettingsRegistry().Save(g_config_path); !saved) {
+    REXLOG_WARN("[settings] could not write {}", g_config_path.string());
   }
 }
 
@@ -165,8 +108,8 @@ void Remember(uint32_t id, int32_t value) {
   }
   it->second = value;
   const std::string text = Format(g_saved);
-  rex::cvar::SetFlagByName(kKey, text);
-  WriteConfig(text);
+  (void)nhl3on3::GetConfig().game_settings.Set(rex::SettingLayer::kRuntime, text);
+  WriteConfig();
 }
 
 }  // namespace
@@ -184,9 +127,9 @@ void UseDefaultGameSettings(bool use_defaults) {
 
 }  // namespace nhl3on3
 
-extern "C" void __imp__sub_82580628(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_82580C90(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_8258B5D0(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__sub_82580628);
+REX_EXTERN(__imp__sub_82580C90);
+REX_EXTERN(__imp__sub_8258B5D0);
 
 namespace {
 
@@ -224,7 +167,7 @@ void NoteDefault(PPCContext& ctx, uint8_t* base, uint32_t adapter, uint32_t id) 
 }  // namespace
 
 // Settings adapter setter(adapter, id, value).
-extern "C" REX_FUNC(sub_82580C90) {
+REX_HOOK_RAW(sub_82580C90) {
   const uint32_t id = ctx.r4.u32, lr = uint32_t(ctx.lr);
   const int32_t value = ctx.r5.s32;
   if (lr == kMenuChange && id <= kMaxSettingId && ctx.r3.u32) {
@@ -236,7 +179,7 @@ extern "C" REX_FUNC(sub_82580C90) {
   }
   if (lr == kMenuChange) {
     REXLOG_INFO("[settings] menu set {} = {}", id, value);
-    if (REXCVAR_GET(restore_game_settings) && id <= kMaxSettingId) {
+    if (NHL3_CFG(restore_game_settings) && id <= kMaxSettingId) {
       Remember(id, value);
     }
     return;
@@ -251,7 +194,7 @@ extern "C" REX_FUNC(sub_82580C90) {
 // settings access). The saved options are applied through the setter the
 // first time it exists, and swapped for or back from the game's defaults when
 // UseDefaultGameSettings changes.
-extern "C" REX_FUNC(sub_8258B5D0) {
+REX_HOOK_RAW(sub_8258B5D0) {
   __imp__sub_8258B5D0(ctx, base);
   const uint32_t adapter = ctx.r3.u32;
   if (!adapter) {
@@ -265,8 +208,8 @@ extern "C" REX_FUNC(sub_8258B5D0) {
       saved = g_saved;
     }
     REXLOG_INFO("[settings] adapter {:08X} created; restoring {} saved settings", adapter,
-                REXCVAR_GET(restore_game_settings) ? saved.size() : 0);
-    if (REXCVAR_GET(restore_game_settings)) {
+                NHL3_CFG(restore_game_settings) ? saved.size() : 0);
+    if (NHL3_CFG(restore_game_settings)) {
       for (const auto& [id, value] : saved) {
         NoteDefault(ctx, base, adapter, id);
         WriteSetting(ctx, base, adapter, id, value);

@@ -8,6 +8,7 @@
 
 #include "nhl3on3_display.h"
 
+#include <format>
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -27,79 +28,15 @@
 #endif
 #endif
 
-#include <fmt/format.h>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
+#include <rex/settings_registry.h>
 
+#include "nhl3on3_guest.h"
 #include "nhl3on3_vr.h"
 #include "runtime_export.h"
-
-REXCVAR_DEFINE_STRING(aspect_ratio, "16:9", "NHL3on3/Display",
-                      "Output aspect ratio: 16:9, 21:9, 32:9, 9:16, 9:21, auto (desktop), or "
-                      "W:H / WxH (for example 3440x1440). Wider than 16:9 widens the in-game "
-                      "camera; narrower (portrait) makes it taller")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_STRING(ultrawide_fov, "hor+", "NHL3on3/Display",
-                      "How ultrawide widens the 3D view: hor+ (same height, more to the "
-                      "sides) or vert- (same width, less above and below). Portrait keeps "
-                      "the width and shows more above and below");
-
-REXCVAR_DEFINE_STRING(portrait_camera, "topdown", "NHL3on3/Display",
-                      "Match camera with a portrait aspect_ratio: topdown (fixed, looking "
-                      "down at the whole rink), classic (closer and more tilted, scrolling "
-                      "up and down the rink with the play) or game (the stock camera)");
-
-REXCVAR_DEFINE_DOUBLE(classic_tilt, 35.0, "NHL3on3/Display",
-                      "Classic portrait camera tilt away from straight down, in degrees");
-
-REXCVAR_DEFINE_DOUBLE(classic_zoom, 0.75, "NHL3on3/Display",
-                      "Classic portrait camera distance, relative to the top-down camera's "
-                      "(smaller is closer)");
-
-REXCVAR_DEFINE_STRING(topdown_direction, "auto", "NHL3on3/Display",
-                      "Which end of the rink is at the top of the top-down camera: auto "
-                      "(follows the game camera's side of the rink) or reverse (the "
-                      "opposite end)");
-
-REXCVAR_DEFINE_DOUBLE(topdown_tilt, 12.0, "NHL3on3/Display",
-                      "Top-down camera tilt away from straight down, in degrees");
-
-REXCVAR_DEFINE_DOUBLE(topdown_roof_height, 20.0, "NHL3on3/Display",
-                      "Top-down camera: hide everything higher than this above the ice "
-                      "(arena roof, scoreboard, lights), in game units (about feet). 0 "
-                      "shows everything");
-
-REXCVAR_DEFINE_BOOL(camera_probe, false, "NHL3on3/Debug",
-                    "Log the game camera's fields a few times in a top-down match");
-
-REXCVAR_DEFINE_DOUBLE(topdown_zoom, 1.0, "NHL3on3/Display",
-                      "Top-down camera distance, relative to the stock camera's at the "
-                      "opening face-off (smaller is closer)");
-
-REXCVAR_DEFINE_STRING(fps_cap, "60", "NHL3on3/Display",
-                      "Frame rate cap: 60 (stock), 90, 120, 144, any value 24-500, display "
-                      "(the display's refresh rate), or unlocked. The game paces itself on "
-                      "the guest vblank, which runs at this rate; vsync only stops tearing")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_BOOL(log_fps, false, "NHL3on3/Display",
-                    "Log the presented frame rate every 5 seconds");
-
-REXCVAR_DEFINE_BOOL(latency_probe, false, "NHL3on3/Display",
-                    "Log input and frame pipeline timing every 5 seconds: controller reads "
-                    "per frame, how old the newest read is when a frame is submitted, and "
-                    "how long the GPU thread takes to process and present each frame");
-
-REXCVAR_DEFINE_STRING(render_quality, "", "NHL3on3/Display",
-                      "Internal render scale preset: 1x (720p), 2x (1440p), 3x (2160p). "
-                      "Empty leaves draw_resolution_scale_x/y untouched")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+#include "nhl3on3_config.h"
 
 namespace {
 
@@ -180,28 +117,43 @@ double DisplayRefreshRate() {
   return 0.0;
 }
 
-void SetIfDefault(std::string_view name, std::string_view value) {
-  if (rex::cvar::GetFlagSource(name) == rex::cvar::Source::kDefault) {
-    rex::cvar::SetFlagByName(name, value);
+// Defaults an SDK setting at the title layer, which any value the player gave
+// (config file, environment, command line) overrides.
+void SetDefault(std::string_view name, std::string_view value) {
+  if (auto set = rex::GetSettingsRegistry().SetText(rex::SettingLayer::kTitle, name, value);
+      !set) {
+    REXLOG_WARN("[display] could not default {} to {}", name, value);
   }
+}
+
+// True when the player gave no value for an SDK setting.
+bool IsDefault(std::string_view name) {
+  auto found = rex::GetSettingsRegistry().Find(name);
+  return !found || (*found)->GetLayer() <= rex::SettingLayer::kTitle;
+}
+
+std::string Value(std::string_view name) {
+  auto found = rex::GetSettingsRegistry().Find(name);
+  return found ? (*found)->GetText() : std::string("?");
 }
 
 }  // namespace
 
 namespace nhl3on3 {
 
-void ConfigureDisplay() {
-  std::string fps = REXCVAR_GET(fps_cap);
-  if (vr::Enabled() && rex::cvar::GetFlagSource("fps_cap") == rex::cvar::Source::kDefault) {
-    // Each eye gets every other frame.
-    fps = "120";
-  }
-  // The SDK's vsync flag paces the guest vblank (false: as fast as it can
-  // go), which the game paces itself on; it doesn't touch the presenter. The
-  // launcher's VSync means "no tearing", so read it as that: it picks the
-  // presenter's sync, and fps_cap alone sets the pacing.
-  const bool present_sync = rex::cvar::GetFlagSource("vsync") == rex::cvar::Source::kDefault ||
-                            rex::cvar::GetFlagByName("vsync") == "true";
+namespace {
+
+void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
+                  const std::string& aspect_ratio) {
+  std::string fps = fps_cap;
+  // The game fetches textures through constants it never sets up; without this
+  // the GPU module rejects those draws. Reading resolves back in full keeps the
+  // score box glyph cache intact.
+  SetDefault("gpu.xenos.allow_invalid_fetch_constants", "true");
+  SetDefault("gpu.xenos.readback_resolve", "full");
+  // The launcher's VSync means "no tearing": it picks the presenter's sync,
+  // and fps_cap alone sets the pacing of the guest vblank.
+  const bool present_sync = IsDefault("gpu.vsync") || Value("gpu.vsync") == "true";
   double rate = 0.0;
   if (fps == "display") {
     rate = DisplayRefreshRate();
@@ -213,68 +165,62 @@ void ConfigureDisplay() {
     std::from_chars(fps.data(), fps.data() + fps.size(), rate);
   }
   const bool unlocked = fps == "unlocked" || fps == "0";
-  rex::cvar::SetFlagByName("vsync", unlocked ? "false" : "true");
+  SetDefault("gpu.vsync", unlocked ? "false" : "true");
   if (!unlocked && rate > 0.0 && rate != 60.0) {
     rate = std::clamp(rate, 24.0, 500.0);
-    SetIfDefault("video_mode_refresh_rate", fmt::format("{}", rate));
+    SetDefault("gpu.vblank_rate", std::format("{}", rate));
+    SetDefault("ui.video_mode_refresh_rate", std::format("{}", rate));
   }
-  SetIfDefault("d3d12_allow_variable_refresh_rate_and_tearing", present_sync ? "false" : "true");
-  SetIfDefault("vulkan_allow_present_mode_immediate", present_sync ? "false" : "true");
+  SetDefault("gpu.d3d12.allow_variable_refresh_rate_and_tearing", present_sync ? "false" : "true");
+  SetDefault("gpu.vulkan.allow_present_mode_immediate", present_sync ? "false" : "true");
   REXLOG_INFO("Frame rate: {}, vsync (presentation) {}",
-              unlocked ? std::string("unlocked") : fmt::format("capped at {:g}", rate > 0.0 ? rate : 60.0),
+              unlocked ? std::string("unlocked")
+                       : std::format("capped at {:g}", rate > 0.0 ? rate : 60.0),
               present_sync ? "on" : "off (tearing allowed)");
 
-  const std::string quality = REXCVAR_GET(render_quality);
   if (!quality.empty()) {
     int scale = std::clamp(quality[0] - '0', 1, 3);
-    SetIfDefault("draw_resolution_scale_x", std::to_string(scale));
-    SetIfDefault("draw_resolution_scale_y", std::to_string(scale));
+    SetDefault("gpu.resolution_scale_x", std::to_string(scale));
+    SetDefault("gpu.resolution_scale_y", std::to_string(scale));
     if (scale > 1) {
       // Scaled matches drop to ~25 FPS on an RTX 3080 with the host render
       // target path, 2x MSAA and memexport readback; this set holds 60.
 #if defined(_WIN32)
-      SetIfDefault("render_target_path_d3d12", "rov");
+      SetDefault("gpu.xenos.render_target_path", "rov");
 #endif
-      SetIfDefault("native_2x_msaa", "false");
-      SetIfDefault("readback_memexport", "false");
+      SetDefault("gpu.xenos.native_2x_msaa", "false");
+      SetDefault("gpu.xenos.readback_memexport", "false");
       // The CPU reads the glyph cache back from the scaled resolve. Sampling
       // the corner of each 2x2 block misses the stroke of a score digit, so
       // the score box draws with the jerseys and no numbers. Sample the center.
-      SetIfDefault("readback_resolve_half_pixel_offset", "true");
+      SetDefault("gpu.xenos.readback_resolve_half_pixel_offset", "true");
     }
   }
-  REXLOG_INFO("Display: vsync {}, render scale {}x{}, fullscreen {}, 2x MSAA {}, "
-              "memexport readback {}, resolve half pixel {}",
-              rex::cvar::GetFlagByName("vsync"),
-              rex::cvar::GetFlagByName("draw_resolution_scale_x"),
-              rex::cvar::GetFlagByName("draw_resolution_scale_y"),
-              rex::cvar::GetFlagByName("fullscreen"),
-              rex::cvar::GetFlagByName("native_2x_msaa"),
-              rex::cvar::GetFlagByName("readback_memexport"),
-              rex::cvar::GetFlagByName("readback_resolve_half_pixel_offset"));
 
-  double aspect = std::clamp(ResolveAspect(REXCVAR_GET(aspect_ratio)), 0.25, 4.0);
+  double aspect = std::clamp(ResolveAspect(aspect_ratio), 0.25, 4.0);
   if (std::fabs(aspect - kNativeAspect) < 0.01) {
+    g_camera_aspect.store(0.0f);
     return;
   }
-  g_camera_aspect.store(float(aspect));
+  // Ultrawide and portrait draw the 3D scene and the 2D UI at different
+  // widths, which needs hooks into the GPU command processor. The 0.14 SDK
+  // keeps that inside its Xenos driver, so the output stays 16:9 for now.
+  REXLOG_WARN("aspect_ratio {} is not available with this SDK yet; staying at 16:9", aspect_ratio);
+}
 
-  // The guest video mode stays 16:9 and the presenter stretches the frame to
-  // fill a window of the target aspect instead of letterboxing it. A wider
-  // video mode loses UI text (glyphs drop out of names, scores and menus); one
-  // narrower than 4:3 switches the game to its 4:3 layouts. The video mode
-  // must be set: left at its default the SDK takes it from the window size.
-  // 1282, not 1280: the SDK only counts a value that differs from the default.
-  const bool wide = aspect > kNativeAspect;
-  const int window_height = wide ? kGuestHeight : 1280;
-  const int window_width = int(std::lround(window_height * aspect)) & ~1;
-  SetIfDefault("video_mode_width", "1282");
-  SetIfDefault("video_mode_height", std::to_string(kGuestHeight));
-  SetIfDefault("window_width", std::to_string(window_width));
-  SetIfDefault("window_height", std::to_string(window_height));
-  SetIfDefault("present_letterbox", "false");
-  REXLOG_INFO("{}: aspect {:.4f}, window {}x{}", wide ? "Ultrawide" : "Portrait", aspect,
-              window_width, window_height);
+}  // namespace
+
+// Applies fps_cap / render_quality / aspect_ratio to the SDK's video, frame
+// pacing and draw-scale settings, now and whenever one of them changes (the
+// config file, environment and command line apply after the app configures).
+// Draw scale and video mode only take effect before the modules initialize.
+rex::ScopeGuard ConfigureDisplay() {
+  auto& config = GetConfig();
+  return rex::Bind<std::string, std::string, std::string>(
+      [](const std::string& fps_cap, const std::string& quality, const std::string& aspect_ratio) {
+        ApplyDisplay(fps_cap, quality, aspect_ratio);
+      },
+      config.fps_cap, config.render_quality, config.aspect_ratio);
 }
 
 float UltrawideAspect() {
@@ -375,7 +321,7 @@ void Poll() {
 #else
     std::this_thread::sleep_for(std::chrono::microseconds(250));
 #endif
-    if (!REXCVAR_GET(latency_probe)) {
+    if (!NHL3_CFG(latency_probe)) {
       continue;
     }
     std::lock_guard lock(mutex);
@@ -390,7 +336,7 @@ void Report(Clock::time_point now) {
     return;
   }
   const std::string gpu =
-      s.gpu ? fmt::format("submit to presented avg {:.1f} max {:.1f} ms, {:.2f} frames in "
+      s.gpu ? std::format("submit to presented avg {:.1f} max {:.1f} ms, {:.2f} frames in "
                           "flight at submit",
                           s.gpu_sum / s.gpu, s.gpu_max, double(s.in_flight_sum) / s.swaps)
             : std::string("submit to presented unknown");
@@ -446,7 +392,7 @@ void OnSwap(uint8_t* base, uint32_t buffer_ptr) {
 namespace nhl3on3 {
 
 void NotePadRead() {
-  if (!REXCVAR_GET(latency_probe)) {
+  if (!NHL3_CFG(latency_probe)) {
     return;
   }
   std::lock_guard lock(probe::mutex);
@@ -457,7 +403,7 @@ void NotePadRead() {
 }  // namespace nhl3on3
 
 // (physical address, size log2): the GPU command ring, 2^(size_log2 + 3) bytes.
-extern "C" REX_FUNC(__imp__VdInitializeRingBuffer) {
+REX_HOOK_RAW(__imp__VdInitializeRingBuffer) {
   static const nhl3on3::GuestFunc original =
       nhl3on3::ResolveRuntimeExport("__imp__VdInitializeRingBuffer");
   {
@@ -472,7 +418,7 @@ extern "C" REX_FUNC(__imp__VdInitializeRingBuffer) {
 }
 
 // (physical address, block size log2): where the GPU writes its read position.
-extern "C" REX_FUNC(__imp__VdEnableRingBufferRPtrWriteBack) {
+REX_HOOK_RAW(__imp__VdEnableRingBufferRPtrWriteBack) {
   static const nhl3on3::GuestFunc original =
       nhl3on3::ResolveRuntimeExport("__imp__VdEnableRingBufferRPtrWriteBack");
   {
@@ -504,7 +450,7 @@ void ReportGuestVideoMode(uint8_t* base, uint32_t mode) {
 }  // namespace
 
 // (X_VIDEO_MODE* out): display width at +0, height at +4.
-extern "C" REX_FUNC(__imp__XGetVideoMode) {
+REX_HOOK_RAW(__imp__XGetVideoMode) {
   static const nhl3on3::GuestFunc original =
       nhl3on3::ResolveRuntimeExport("__imp__XGetVideoMode");
   const uint32_t mode = ctx.r3.u32;
@@ -512,7 +458,7 @@ extern "C" REX_FUNC(__imp__XGetVideoMode) {
   ReportGuestVideoMode(base, mode);
 }
 
-extern "C" REX_FUNC(__imp__VdQueryVideoMode) {
+REX_HOOK_RAW(__imp__VdQueryVideoMode) {
   static const nhl3on3::GuestFunc original =
       nhl3on3::ResolveRuntimeExport("__imp__VdQueryVideoMode");
   const uint32_t mode = ctx.r3.u32;
@@ -521,17 +467,17 @@ extern "C" REX_FUNC(__imp__VdQueryVideoMode) {
 }
 
 // (swap packet address in the ring, ...)
-extern "C" REX_FUNC(__imp__VdSwap) {
+REX_HOOK_RAW(__imp__VdSwap) {
   static const nhl3on3::GuestFunc original = nhl3on3::ResolveRuntimeExport("__imp__VdSwap");
   static std::once_flag draw_hooks;
   std::call_once(draw_hooks, nhl3on3::InstallDrawHooks);
   if (nhl3on3::vr::Enabled()) {
     nhl3on3::vr::OnGuestSwap();
   }
-  if (REXCVAR_GET(latency_probe)) {
+  if (NHL3_CFG(latency_probe)) {
     probe::OnSwap(base, ctx.r3.u32);
   }
-  if (REXCVAR_GET(log_fps)) {
+  if (NHL3_CFG(log_fps)) {
     using Clock = std::chrono::steady_clock;
     static Clock::time_point window_start = Clock::now();
     static uint32_t frames = 0;
@@ -595,7 +541,7 @@ void StoreRow(uint8_t* matrix, int row, const Vec3& value) {
   }
 }
 
-std::string Format(const Vec3& v) { return fmt::format("({:.2f}, {:.2f}, {:.2f})", v[0], v[1], v[2]); }
+std::string Format(const Vec3& v) { return std::format("({:.2f}, {:.2f}, {:.2f})", v[0], v[1], v[2]); }
 
 // World axes and distance come from the stock camera when a match starts: its
 // up row picks the world up axis, its view direction picks the rink's long axis
@@ -748,12 +694,12 @@ Vec3 Apply(uint8_t* matrix) {
   FollowStockDirection(state, right, up, at);
 
   const Vec3 screen_up =
-      REXCVAR_GET(topdown_direction) == "reverse" ? state.rink_long * -1.0f : state.rink_long;
-  const bool classic = REXCVAR_GET(portrait_camera) == "classic" && !nhl3on3::vr::Enabled();
-  const double tilt_degrees = classic ? REXCVAR_GET(classic_tilt) : REXCVAR_GET(topdown_tilt);
+      NHL3_CFG(topdown_direction) == "reverse" ? state.rink_long * -1.0f : state.rink_long;
+  const bool classic = NHL3_CFG(portrait_camera) == "classic" && !nhl3on3::vr::Enabled();
+  const double tilt_degrees = classic ? NHL3_CFG(classic_tilt) : NHL3_CFG(topdown_tilt);
   const float tilt = float(std::clamp(tilt_degrees, 0.0, 80.0) * 3.14159265358979 / 180.0);
   const float zoom = float(std::clamp(
-      classic ? REXCVAR_GET(classic_zoom) * REXCVAR_GET(topdown_zoom) : REXCVAR_GET(topdown_zoom),
+      classic ? NHL3_CFG(classic_zoom) * NHL3_CFG(topdown_zoom) : NHL3_CFG(topdown_zoom),
       0.1, 10.0));
 
   // Classic: the camera scrolls along the rink to where the stock camera looks
@@ -810,7 +756,7 @@ std::mutex g_roof_mutex;
 RoofPlane g_roof;
 
 void PublishRoof(const uint8_t* camera, const Vec3& world_up, float window_w, float window_h) {
-  const float height = float(REXCVAR_GET(topdown_roof_height));
+  const float height = float(NHL3_CFG(topdown_roof_height));
   if (height <= 0.0f) {
     return;
   }
@@ -854,7 +800,7 @@ void ApplyEye(uint8_t* matrix, const nhl3on3::vr::EyeView& eye) {
   nhl3on3::vr::TableTransform(scale, centre);
   const Vec3 up_axis = g_state.world_up;
   const Vec3 ahead_axis =
-      REXCVAR_GET(topdown_direction) == "reverse" ? g_state.rink_long * -1.0f : g_state.rink_long;
+      NHL3_CFG(topdown_direction) == "reverse" ? g_state.rink_long * -1.0f : g_state.rink_long;
   // The camera's right row points to the left of the screen (RenderWare), so
   // the player's right is the top-down camera's right row reversed.
   const Vec3 left_axis = Cross(ahead_axis, up_axis * -1.0f) * g_state.handedness;
@@ -939,12 +885,12 @@ void Nhl3on3GameCameraWindowHook(PPCRegister& r25, PPCRegister& f0, PPCRegister&
                                  PPCRegister& f13) {
   if (nhl3on3::vr::Enabled()) {
     nhl3on3::vr::EyeView eye;
-    auto* memory = REX_KERNEL_MEMORY();
-    if (!memory || std::fabs(float(f1.f64) - float(kNativeAspect)) >= 0.001f ||
+    uint8_t* const membase = nhl3on3::GuestBase();
+    if (!membase || std::fabs(float(f1.f64) - float(kNativeAspect)) >= 0.001f ||
         !nhl3on3::vr::FrameEye(eye)) {
       return;
     }
-    uint8_t* camera = memory->virtual_membase() + r25.u32;
+    uint8_t* camera = membase + r25.u32;
     const topdown::Vec3 world_up = topdown::Apply(camera);
     topdown::ApplyEye(camera, eye);
     f13.f64 = double(eye.tan_x);
@@ -960,21 +906,21 @@ void Nhl3on3GameCameraWindowHook(PPCRegister& r25, PPCRegister& f0, PPCRegister&
     return;
   }
   const bool topdown =
-      aspect < float(kNativeAspect) && (REXCVAR_GET(portrait_camera) == "topdown" ||
-                                        REXCVAR_GET(portrait_camera) == "classic");
+      aspect < float(kNativeAspect) && (NHL3_CFG(portrait_camera) == "topdown" ||
+                                        NHL3_CFG(portrait_camera) == "classic");
   const uint8_t* camera = nullptr;
   topdown::Vec3 world_up{};
   if (topdown) {
-    if (auto* memory = REX_KERNEL_MEMORY()) {
-      world_up = topdown::Apply(memory->virtual_membase() + r25.u32);
-      camera = memory->virtual_membase() + r25.u32;
-      if (REXCVAR_GET(camera_probe)) {
+    if (uint8_t* const membase = nhl3on3::GuestBase()) {
+      world_up = topdown::Apply(membase + r25.u32);
+      camera = membase + r25.u32;
+      if (NHL3_CFG(camera_probe)) {
         static std::atomic<int> calls{0};
         const int call = calls.fetch_add(1);
         if (call == 0 || call == 600 || call == 3000) {
           std::string line;
           for (int offset = 64; offset < 384; offset += 4) {
-            line += fmt::format(" +{}={:g}", offset, topdown::LoadFloat(camera + offset));
+            line += std::format(" +{}={:g}", offset, topdown::LoadFloat(camera + offset));
           }
           REXLOG_INFO("Topdown: camera {:08X} fields{}", r25.u32, line);
         }
@@ -982,7 +928,7 @@ void Nhl3on3GameCameraWindowHook(PPCRegister& r25, PPCRegister& f0, PPCRegister&
     }
   }
   const float ratio = float(aspect / kNativeAspect);
-  const bool hor_plus = ratio > 1.0f && REXCVAR_GET(ultrawide_fov) != "vert-";
+  const bool hor_plus = ratio > 1.0f && NHL3_CFG(ultrawide_fov) != "vert-";
   static thread_local float last_ratio = 0.0f;
   static thread_local bool last_topdown = false;
   if (ratio != last_ratio || topdown != last_topdown) {
@@ -1038,7 +984,7 @@ void WidenCullFrustum(uint8_t* frustum) {
   if (aspect <= 0.0f) {
     return;
   }
-  const std::string portrait_camera = REXCVAR_GET(portrait_camera);
+  const std::string portrait_camera = NHL3_CFG(portrait_camera);
   if (aspect < float(kNativeAspect) &&
       (portrait_camera == "topdown" || portrait_camera == "classic")) {
     // The frustum may come from the game's own camera, which keeps swinging
@@ -1054,7 +1000,7 @@ void WidenCullFrustum(uint8_t* frustum) {
     return;
   }
   const float ratio = float(aspect / kNativeAspect);
-  const bool hor_plus = ratio > 1.0f && REXCVAR_GET(ultrawide_fov) != "vert-";
+  const bool hor_plus = ratio > 1.0f && NHL3_CFG(ultrawide_fov) != "vert-";
   uint8_t* angle = frustum + (hor_plus ? 0 : 4);
   const float widen = hor_plus ? ratio : 1.0f / ratio;
   if (widen <= 1.0f) {
@@ -1072,12 +1018,12 @@ void WidenCullFrustum(uint8_t* frustum) {
 // r31 = frustum (see WidenCullFrustum); f1 = its horizontal half-angle, which
 // the function goes on to make the bounding cone from.
 void Nhl3on3CullFrustumHook(PPCRegister& r31, PPCRegister& f1) {
-  auto* memory = REX_KERNEL_MEMORY();
-  if (!memory) {
+  uint8_t* const membase = nhl3on3::GuestBase();
+  if (!membase) {
     return;
   }
-  WidenCullFrustum(memory->virtual_membase() + r31.u32);
-  const uint8_t* angles = memory->virtual_membase() + r31.u32;
+  WidenCullFrustum(membase + r31.u32);
+  const uint8_t* angles = membase + r31.u32;
   const float widest = std::max(topdown::LoadFloat(angles), topdown::LoadFloat(angles + 4));
   if (widest > float(f1.f64) && widest < 1.5f) {
     f1.f64 = double(widest);
@@ -1091,11 +1037,11 @@ void Nhl3on3ScreenProjectHook(PPCRegister& r31) {
   if (kx >= 1.0f && ky >= 1.0f) {
     return;
   }
-  auto* memory = REX_KERNEL_MEMORY();
-  if (!memory) {
+  uint8_t* const membase = nhl3on3::GuestBase();
+  if (!membase) {
     return;
   }
-  uint8_t* point = memory->virtual_membase() + r31.u32;
+  uint8_t* point = membase + r31.u32;
   const float x = topdown::LoadFloat(point);
   const float y = topdown::LoadFloat(point + 4);
   topdown::StoreFloat(point, 640.0f + (x - 640.0f) / kx);

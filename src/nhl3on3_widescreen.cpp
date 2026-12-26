@@ -32,24 +32,6 @@
 #include <rex/logging.h>
 #include <rex/runtime.h>
 
-REXCVAR_DEFINE_BOOL(draw_trace, false, "NHL3on3/Debug",
-                    "Log a summary of each frame's draws (shaders, viewport, render target) "
-                    "every 5 seconds");
-
-REXCVAR_DEFINE_BOOL(ultrawide_ui_16x9, true, "NHL3on3/Display",
-                    "With an ultrawide or portrait aspect_ratio, keep menus, HUD and movies at "
-                    "16:9 in the centre of the screen; only the 3D game view fills it");
-
-REXCVAR_DEFINE_STRING(portrait_ui_position, "top", "NHL3on3/Display",
-                      "With a portrait aspect_ratio and ultrawide_ui_16x9, where the 16:9 "
-                      "menus and HUD sit: top, center or bottom");
-
-REXCVAR_DEFINE_STRING(ultrawide_ui_shaders,
-                      "F07567B2B29BD61D,E3E21FD906F68A1C,5773DC18083C4C20",
-                      "NHL3on3/Debug",
-                      "Pixel shader hashes (as draw_trace logs them, separated by ',') whose "
-                      "full-frame draws are 2D and kept at 16:9 by ultrawide_ui_16x9");
-
 namespace {
 
 namespace gfx = rex::graphics;
@@ -195,12 +177,12 @@ std::atomic<float> g_ui_centre_y{kFrameHeight / 2.0f};  // frame row ky scales a
 void RefreshUiSettings() {
   const float aspect = nhl3on3::UltrawideAspect();
   const float native = float(16.0 / 9.0);
-  const bool on = REXCVAR_GET(ultrawide_ui_16x9) && aspect > 0.0f;
+  const bool on = NHL3_CFG(ultrawide_ui_16x9) && aspect > 0.0f;
   g_ui_squeeze_x.store((on && aspect > native) ? native / aspect : 1.0f,
                        std::memory_order_relaxed);
   g_ui_squeeze_y.store((on && aspect < native) ? aspect / native : 1.0f,
                        std::memory_order_relaxed);
-  const std::string position = REXCVAR_GET(portrait_ui_position);
+  const std::string position = NHL3_CFG(portrait_ui_position);
   g_ui_centre_y.store(position == "center" ? kFrameHeight / 2.0f
                       : position == "bottom" ? float(kFrameHeight)
                                              : 0.0f,
@@ -212,7 +194,7 @@ void RefreshUiSettings() {
     g_ui_squeeze_y.store(ky, std::memory_order_relaxed);
     g_ui_centre_y.store(kFrameHeight / 2.0f, std::memory_order_relaxed);
   }
-  const std::string list = REXCVAR_GET(ultrawide_ui_shaders);
+  const std::string list = NHL3_CFG(ultrawide_ui_shaders);
   if (list == g_ui_list) {
     return;
   }
@@ -375,7 +357,7 @@ bool DrawWithRoofCut(gfx::CommandProcessor* cp, gfx::xenos::PrimitiveType prim, 
 bool HookedDraw(gfx::CommandProcessor* cp, gfx::xenos::PrimitiveType prim, uint32_t count,
                 void* index_buffer, bool major_mode_explicit) {
   const bool ui = IsUiDraw(cp);
-  if (REXCVAR_GET(draw_trace)) {
+  if (NHL3_CFG(draw_trace)) {
     TraceDraw(cp, ui);
   }
   if (!ui) {
@@ -393,7 +375,7 @@ bool HookedDraw(gfx::CommandProcessor* cp, gfx::xenos::PrimitiveType prim, uint3
 }
 
 void HookedSwap(gfx::CommandProcessor* cp, uint32_t ptr, uint32_t width, uint32_t height) {
-  if (REXCVAR_GET(draw_trace)) {
+  if (NHL3_CFG(draw_trace)) {
     DumpFrame();
   }
   RefreshUiSettings();

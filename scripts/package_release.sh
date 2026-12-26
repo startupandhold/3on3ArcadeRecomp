@@ -81,12 +81,37 @@ if [[ -f $win_build/nhl3on3.exe ]]; then
   name=NHL3on3-$version-windows_64_portable
   dir=$stage_root/$name
   mkdir -p "$dir"
-  require "$win_build/nhl3on3.exe" "$win_build/rexruntime.dll" "$win_build/rexgpu-xenos.dll"
+  require "$win_build/nhl3on3.exe"
   require_fresh "$win_build/nhl3on3.exe"
-  cp "$win_build/nhl3on3.exe" "$win_build/rexruntime.dll" "$win_build/rexgpu-xenos.dll" "$dir/"
+  cp "$win_build/nhl3on3.exe" "$dir/"
+  # 0.14 ships a modular runtime: copy every Release DLL staged next to the game.
+  shopt -s nullglob
+  win_dlls=("$win_build"/*.dll)
+  shopt -u nullglob
+  if [[ ${#win_dlls[@]} -eq 0 ]]; then
+    echo "missing runtime DLLs in $win_build" >&2
+    exit 1
+  fi
+  for dll in "${win_dlls[@]}"; do
+    base=$(basename "$dll")
+    # Skip SDK debug / RelWithDebInfo DLLs (rexappd.dll, rexapprd.dll). Names
+    # like rexhid.dll and rexbased.dll are Release libraries, so only drop a
+    # *d.dll when the matching Release DLL is also present.
+    if [[ $base == *rd.dll ]]; then
+      continue
+    fi
+    if [[ $base == *d.dll ]]; then
+      release_name=${base%d.dll}.dll
+      if [[ -f $win_build/$release_name ]]; then
+        continue
+      fi
+    fi
+    cp "$dll" "$dir/"
+  done
   cp thirdparty/openxr/bin/openxr_loader.dll "$dir/"
   cp launcher/nhl3on3_launcher.ps1 "launcher/NHL3on3 Launcher.bat" "$dir/"
   cp release/README-windows.txt "$dir/README.txt"
+  cp recomplauncher.json "$dir/recomplauncher.json"
   if [[ -n $vcredist && -d $vcredist ]]; then
     for dll in msvcp140.dll msvcp140_atomic_wait.dll vcruntime140.dll vcruntime140_1.dll; do
       require "$vcredist/$dll"
@@ -107,18 +132,23 @@ if [[ -f $linux_build/nhl3on3 ]]; then
   name=NHL3on3-$version-linux_64
   dir=$stage_root/$name
   mkdir -p "$dir"
-  require "$linux_build/nhl3on3" "$linux_build/nhl3on3-launcher" \
-          "$linux_build/librexruntime.so" "$linux_build/librexgpu-xenos.so"
+  require "$linux_build/nhl3on3" "$linux_build/nhl3on3-launcher"
   require_fresh "$linux_build/nhl3on3"
-  cp "$linux_build/nhl3on3" "$linux_build/nhl3on3-launcher" \
-     "$linux_build/librexruntime.so" "$linux_build/librexgpu-xenos.so" "$dir/"
-  if readelf -d "$dir/nhl3on3" "$dir/librexruntime.so" "$dir/librexgpu-xenos.so" |
-      grep -q 'NEEDED.*libTracyClient'; then
-    cp "$linux_build/libTracyClient.so" "$dir/"
+  cp "$linux_build/nhl3on3" "$linux_build/nhl3on3-launcher" "$dir/"
+  # 0.14 ships a modular runtime: copy every shared library staged next to the game.
+  # SDL3's SONAME is libSDL3.so.0, so *.so alone would leave the Linux build unable to start.
+  shopt -s nullglob
+  libs=("$linux_build"/*.so "$linux_build"/*.so.*)
+  shopt -u nullglob
+  if [[ ${#libs[@]} -eq 0 ]]; then
+    echo "missing shared libraries in $linux_build" >&2
+    exit 1
   fi
+  cp -a "${libs[@]}" "$dir/"
   strip --strip-unneeded "$dir/nhl3on3" "$dir/nhl3on3-launcher"
   chmod 755 "$dir/nhl3on3" "$dir/nhl3on3-launcher"
   cp release/README-linux.txt "$dir/README.txt"
+  cp recomplauncher.json "$dir/recomplauncher.json"
   stage_common "$dir"
   rm -f "$out/$name.tar.gz"
   tar -C "$stage_root" --owner=0 --group=0 -czf "$out/$name.tar.gz" "$name"

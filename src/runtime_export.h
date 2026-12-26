@@ -14,11 +14,11 @@ namespace nhl3on3 {
 
 using GuestFunc = void (*)(PPCContext&, uint8_t*);
 
-// Finds the SDK runtime's implementation of a guest export that this
+// Finds the SDK kernel's implementation of a guest export that this
 // executable overrides, so the override can forward to it.
 inline GuestFunc ResolveRuntimeExport(const char* name) {
 #if defined(_WIN32)
-  for (const wchar_t* module : {L"rexruntime.dll", L"rexruntimerd.dll", L"rexruntimed.dll"}) {
+  for (const wchar_t* module : {L"rexkernel.dll", L"rexkernelrd.dll", L"rexkerneld.dll"}) {
     if (HMODULE handle = GetModuleHandleW(module)) {
       if (auto* fn = GetProcAddress(handle, name)) {
         return reinterpret_cast<GuestFunc>(fn);

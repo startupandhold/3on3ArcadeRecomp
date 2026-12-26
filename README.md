@@ -4,20 +4,25 @@ A native Windows and Linux port of **3 on 3 NHL Arcade** (Xbox Live Arcade,
 2009), statically recompiled from the Xbox 360 executable with
 [ReXGlue](https://github.com/rexglue/rexglue-sdk). It runs without an emulator, at higher
 resolutions and frame rates, with ultrawide (WIP) support and online play.
+The Linux build runs on the Steam Deck.
 
 **No game content is included.** You need your own copy of the game: the
 release only contains the recompiled engine, and you add the game files to it.
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 ## Download
 
 Get the latest build from the
-[Releases page](https://github.com/startupandhold/3on3ArcadeRecomp/releases).
-Each release has one archive per platform:
+[Releases page](https://github.com/startupandhold/3on3ArcadeRecomp/releases),
+or install a release that includes `recomplauncher.json` with
+[RecompLauncher](https://recomplauncher.com/). Each GitHub release has one
+archive per platform:
 
 | File | For |
 | --- | --- |
 | `NHL3on3-<version>-windows_64_portable.zip` | 64-bit Windows 10 / 11 |
-| `NHL3on3-<version>-linux_64.tar.gz` | 64-bit (x86-64) Linux |
+| `NHL3on3-<version>-linux_64.tar.gz` | 64-bit (x86-64) Linux and Steam Deck |
 | `NHL3on3-<version>-SHA256SUMS.txt` | Checksums of the two archives |
 
 Both are portable: unpack anywhere, nothing gets installed, and settings stay
@@ -27,12 +32,13 @@ in that folder. Each archive unpacks to a single folder:
 NHL3on3-<version>-windows_64_portable/     NHL3on3-<version>-linux_64/
 ├── nhl3on3.exe                            ├── nhl3on3
 ├── NHL3on3 Launcher.bat                   ├── nhl3on3-launcher
-├── nhl3on3_launcher.ps1                   ├── librexruntime.so
-├── rexruntime.dll                         ├── librexgpu-xenos.so
-├── rexgpu-xenos.dll                       ├── README.txt
-├── msvcp140*.dll, vcruntime140*.dll       ├── LICENSE.txt
-├── README.txt                             └── game/
-├── LICENSE.txt                                └── PUT_GAME_FILES_HERE.txt
+├── nhl3on3_launcher.ps1                   ├── librex*.so, libSDL3.so*
+├── rex*.dll, SDL3.dll                     ├── recomplauncher.json
+├── openxr_loader.dll                      ├── README.txt
+├── recomplauncher.json                    ├── LICENSE.txt
+├── msvcp140*.dll, vcruntime140*.dll       └── game/
+├── README.txt                                 └── PUT_GAME_FILES_HERE.txt
+├── LICENSE.txt
 └── game/
     └── PUT_GAME_FILES_HERE.txt
 ```
@@ -49,8 +55,12 @@ first time you save settings or play.
   GCC 13: Ubuntu 24.04, Debian 13, Fedora 39, Arch, or newer), a Vulkan
   driver (Mesa or the NVIDIA driver), and an X11 or Wayland desktop.
   Everything else is bundled.
+- **Steam Deck:** SteamOS 3.6 or newer. Use the Linux archive in Desktop
+  Mode, or install the same Linux build through RecompLauncher. Game Mode
+  can add `nhl3on3` or `nhl3on3-launcher` as a non-Steam game. The Deck's
+  controls work as an Xbox pad; fullscreen is the default.
 - A controller is recommended (anything SDL supports: Xbox, PlayStation,
-  Switch Pro, and more).
+  Switch Pro, Steam Deck, and more).
 
 ## Setup
 
@@ -61,6 +71,15 @@ first time you save settings or play.
    automatically the first time you play.
 3. **Start the launcher**: `NHL3on3 Launcher.bat` on Windows, `nhl3on3-launcher`
    on Linux. Choose your settings and press **Play**.
+
+**RecompLauncher** does the same setup for you: it asks for your copy, checks
+the title ID, unpacks it into `game/`, writes the settings, and starts the
+game. Saves, settings, caches and logs then live in RecompLauncher's data
+folder for this game (`recompdata` inside the install). Existing portable
+installs still keep those files beside the executable. The file that
+describes that setup is `recomplauncher.json` in each release
+([SDK](https://recomplauncher.com/sdk)). The game also accepts `--game` with
+a package file or a folder that holds `default.xex`.
 
 After the first run you can also start `nhl3on3.exe` / `nhl3on3` directly; it
 uses the saved settings.
@@ -95,7 +114,7 @@ that differ from the defaults and keeps any other lines you add by hand.
 | Tab | Settings |
 | --- | --- |
 | Display | Fullscreen, window size, monitor, aspect ratio (16:9, 21:9, 32:9, auto or custom), frame rate cap (60 to 240 or unlocked), VSync |
-| Graphics | Internal resolution (720p, 1440p, 2160p), anisotropic filtering, native 2x MSAA |
+| Graphics | Internal resolution (720p, 1440p, 2160p), anisotropic filtering, native 2x MSAA, direct renderer (experimental) |
 | Game | Skip intro movie, mute audio, controller backend (Windows), keyboard as controller |
 | Online | Online play, gamertag, server, connect through server, advertised IP |
 
@@ -129,13 +148,17 @@ To run your own server, see [server/README.md](server/README.md).
 - **The Linux launcher shows a Vulkan error:** install your GPU's Vulkan
   driver (for example `mesa-vulkan-drivers` on Debian/Ubuntu). You can still
   edit `nhl3on3.toml` by hand and run `./nhl3on3`.
+- **Steam Deck:** use the Linux archive, not the Windows zip. If the game
+  closes at startup, confirm SteamOS is 3.6 or newer (`ldd --version` should
+  report glibc 2.38 or later). Desktop Mode needs a Vulkan driver, which
+  SteamOS already ships.
 - **Anything else:** the game writes logs to `logs/` beside the executable;
   please attach the newest one to a bug report.
 
 ## Building from source
 
 You need the game's `default.xex` (the code is recompiled from it), the
-ReXGlue SDK 0.10.0, CMake 3.25+, Ninja and Clang 20. Windows builds also need
+ReXGlue SDK 0.14.0 (nightly 1067d550), CMake 3.25+, Ninja and Clang 20. Windows builds also need
 Visual Studio 2022 (for the MSVC libraries and the Windows SDK).
 
 1. Extract the game into `game/extracted/` (so that
@@ -176,6 +199,7 @@ Output goes to `out/build/<preset>/`. When run from there, the game finds
 | `server/` | Matchmaking and relay server (Python), deployable to Fly.io |
 | `tools/` | Reverse engineering and packaging helpers (STFS extraction, UI archive tools) |
 | `release/` | Readmes and placeholders copied into the release archives |
+| `recomplauncher.json` | RecompLauncher setup, settings and save paths |
 | `scripts/` | Build and packaging scripts |
 
 ## Credits and legal
@@ -185,6 +209,8 @@ That covers this project's own code only, not the game it runs or the
 third-party components below, which keep their own licenses.
 
 - Recompiled with [ReXGlue](https://github.com/rexglue/rexglue-sdk).
+- Easy Setup and Big Picture launching through
+  [RecompLauncher](https://recomplauncher.com/).
 - The Linux launcher uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT,
   `launcher/thirdparty/imgui/LICENSE.txt`) and [SDL3](https://libsdl.org) (zlib).
 
@@ -193,3 +219,14 @@ Electronic Arts, the NHL, the NHLPA or Microsoft. 3 on 3 NHL Arcade and all
 related names, logos and content belong to their respective owners. This
 repository and its releases contain no game assets; you must own the game to
 play.
+
+## ReXGlue 0.14 migration status
+
+The project builds against ReXGlue SDK 0.14.0-dev (nightly `1067d550`). It starts and reaches the title screen on Windows. The SDK moved to modular DLLs and a settings registry, so some features are not ported yet:
+
+- **Ultrawide / portrait output and the Top-down camera**: the SDK no longer exposes the GPU command processor, so output stays 16:9 and a warning is logged.
+- **VR (OpenXR)**: stubbed off for the same reason.
+- **Online play**: the SDK no longer exposes the native socket behind a guest socket handle. The datagram relay, lockstep tunnel and stale-error repair are inactive, and the gamertag falls back to `User` unless `online_gamertag` is set. Online play is untested.
+- **Linux build and launcher**: rebuilt against 0.14 for desktop Linux and
+  Steam Deck.
+- Config keys in `nhl3on3.toml` still work. The SDK maps old names (`fullscreen`, `vsync`, `window_width`, ...) to their new scoped names and logs a notice.

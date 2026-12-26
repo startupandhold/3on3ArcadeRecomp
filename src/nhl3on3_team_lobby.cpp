@@ -68,7 +68,10 @@
 #include "nhl3on3_team_lobby.h"
 #include "nhl3on3_lockstep_relay.h"
 #include "nhl3on3_roster.h"
+#include "nhl3on3_config.h"
+#include "nhl3on3_guest.h"
 
+#include <format>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -81,29 +84,18 @@
 #include <string>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xmemory.h>
-
-REXCVAR_DECLARE(int32_t, team_play);
-REXCVAR_DECLARE(int32_t, goalie_test);
-
-REXCVAR_DEFINE_BOOL(play_goalie, false, "NHL3on3/Online",
-                    "Ask to play goalie in online team play (the first player on a side to "
-                    "ask gets it; otherwise a side's fourth player is its goalie)");
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
 
 bool Nhl3on3RankedSearch();
 uint32_t Nhl3on3LocalIp();
 
 // Script native helpers: argument (index) -> value, value -> number,
 // argument (index) -> C string ("" if not a string), C string -> returned value.
-extern "C" REX_FUNC(sub_82C03D10);
-extern "C" REX_FUNC(sub_82C00868);
-extern "C" REX_FUNC(sub_829BD130);
-extern "C" REX_FUNC(sub_829CC260);
+REX_EXTERN(sub_82C03D10);
+REX_EXTERN(sub_82C00868);
+REX_EXTERN(sub_829BD130);
+REX_EXTERN(sub_829CC260);
 
 namespace nhl3on3::team_lobby {
 namespace {
@@ -206,7 +198,7 @@ void LogTable(Lobby& lobby) {
   std::string text;
   for (uint32_t i = 0; i < lobby.count && i < lobby.players.size(); ++i) {
     const Player& p = lobby.players[i];
-    text += fmt::format("{}{}={}{}", text.empty() ? "" : ", ", p.name.empty() ? "?" : p.name,
+    text += std::format("{}{}={}{}", text.empty() ? "" : ", ", p.name.empty() ? "?" : p.name,
                         EffectiveSide(lobby, i),
                         p.side < 0 || !PicksApply(lobby) ? " (default)" : "");
   }
@@ -375,7 +367,7 @@ RosterState CheckRosters(Lobby& lobby) {
     std::string versions;
     for (uint32_t i = 0; i < lobby.count && i < lobby.players.size(); ++i) {
       if (!lobby.players[i].roster_id.empty()) {
-        versions += fmt::format("{}{} v{}", versions.empty() ? "" : ", ", lobby.players[i].name,
+        versions += std::format("{}{} v{}", versions.empty() ? "" : ", ", lobby.players[i].name,
                                 lobby.players[i].version);
       }
     }
@@ -499,7 +491,7 @@ std::string LockMessage(Lobby& lobby) {
   std::string message;
   for (uint32_t i = 0; i < lobby.players.size(); ++i) {
     if (lobby.players[i].lock >= 0 && (lobby.local == 0 || int(i) == lobby.local)) {
-      message += fmt::format("{}{}={}", message.empty() ? "TPP|" : ";", i, lobby.players[i].lock);
+      message += std::format("{}{}={}", message.empty() ? "TPP|" : ";", i, lobby.players[i].lock);
     }
   }
   if (lobby.local == 0) {
@@ -513,15 +505,18 @@ uint32_t GuestText(const std::string& text, uint32_t slot) {
   constexpr uint32_t kSize = 512;
   static uint32_t buffers[2] = {};
   uint32_t& buffer = buffers[slot];
-  auto* memory = REX_KERNEL_MEMORY();
+  uint8_t* const base = nhl3on3::GuestBase();
+  if (!base) {
+    return 0;
+  }
   if (!buffer) {
-    buffer = memory->SystemHeapAlloc(kSize);
+    buffer = nhl3on3::AllocGuestBuffer(kSize);
     if (!buffer) {
       return 0;
     }
   }
   const size_t n = std::min<size_t>(text.size(), kSize - 1);
-  auto* p = reinterpret_cast<char*>(memory->TranslateVirtual(buffer));
+  auto* p = reinterpret_cast<char*>(base + buffer);
   std::memcpy(p, text.data(), n);
   p[n] = 0;
   return buffer;
@@ -534,7 +529,7 @@ void SendToPeers(const PPCContext& caller, uint8_t* base, const std::string& tex
     return;
   }
   PPCFunc* send =
-      rex::runtime::ResolveIndirectFunction(Load32(base, Load32(base, adaptor) + kSendToPeersSlot));
+      rex::ppc::ResolveFunction(Load32(base, Load32(base, adaptor) + kSendToPeersSlot));
   const uint32_t guest = GuestText(text, 1);
   if (!send || !guest) {
     return;
@@ -565,13 +560,13 @@ void MaybeSend(const PPCContext& ctx, uint8_t* base) {
     if (lobby.local == 0) {
       for (uint32_t i = 0; i < lobby.count && i < lobby.players.size(); ++i) {
         if (lobby.players[i].side >= 0) {
-          message += fmt::format("{}{}={}", message.empty() ? "TPT|" : ";", i,
+          message += std::format("{}{}={}", message.empty() ? "TPT|" : ";", i,
                                  lobby.players[i].side);
         }
       }
     } else if (uint32_t(lobby.local) < lobby.players.size() &&
                lobby.players[lobby.local].side >= 0) {
-      message = fmt::format("TPS|{}={}", lobby.local, lobby.players[lobby.local].side);
+      message = std::format("TPS|{}={}", lobby.local, lobby.players[lobby.local].side);
     }
     if (roster_due) {
       lobby.sent_roster_id = roster_id;
@@ -579,7 +574,7 @@ void MaybeSend(const PPCContext& ctx, uint8_t* base) {
         lobby.players[lobby.local].roster_id = roster_id;
         lobby.players[lobby.local].version = nhl3on3::kNetProtocolVersion;
       }
-      roster_message = fmt::format("TRF|{};{}", roster_id, nhl3on3::kNetProtocolVersion);
+      roster_message = std::format("TRF|{};{}", roster_id, nhl3on3::kNetProtocolVersion);
     }
   }
   if (!message.empty()) {
@@ -659,7 +654,7 @@ int GoalieOf(const Lobby& lobby, uint32_t side) {
     last = int(i);
     ++count;
   }
-  if (REXCVAR_GET(goalie_test) == int32_t(side)) {
+  if (NHL3_CFG(goalie_test) == int32_t(side)) {
     return first;
   }
   return count >= kMaxPerSide ? last : -1;
@@ -667,7 +662,7 @@ int GoalieOf(const Lobby& lobby, uint32_t side) {
 
 // The lock the local player reports: the screen's, or goalie if asked for.
 int LocalLock(int screen_lock) {
-  return REXCVAR_GET(play_goalie) ? kGoalieLock : screen_lock;
+  return NHL3_CFG(play_goalie) ? kGoalieLock : screen_lock;
 }
 
 // Answers one request; returns the text the script gets back.
@@ -727,7 +722,7 @@ std::string Handle(const PPCContext& ctx, uint8_t* base, int32_t code) {
     {
       std::lock_guard lock(g_lobby.mutex);
       Lobby& lobby = g_lobby;
-      if (REXCVAR_GET(team_play) < 3 || Nhl3on3RankedSearch() || !PicksApply(lobby) || me < 0 ||
+      if (NHL3_CFG(team_play) < 3 || Nhl3on3RankedSearch() || !PicksApply(lobby) || me < 0 ||
           uint32_t(me) >= kMaxPlayers) {
         return {};
       }
@@ -947,7 +942,7 @@ void NoteAddress(uint32_t ip) {
     lobby.mixed_logged = true;
     std::string list;
     for (const uint32_t a : lobby.addresses) {
-      list += fmt::format("{}{}.{}.{}.{}", list.empty() ? "" : ", ", a >> 24, (a >> 16) & 0xFF,
+      list += std::format("{}{}.{}.{}.{}", list.empty() ? "" : ", ", a >> 24, (a >> 16) & 0xFF,
                           (a >> 8) & 0xFF, a & 0xFF);
     }
     REXLOG_WARN("[team] MIXED CONNECTION: some players are on the server tunnel (10.66.x.y) "
@@ -1029,8 +1024,8 @@ void OnControlMessage(std::string_view text) {
 }  // namespace nhl3on3::team_lobby
 
 // GetControllerLogin(controller) script native; see the top of this file.
-extern "C" REX_FUNC(__imp__sub_82AC9248);
-extern "C" REX_FUNC(sub_82AC9248) {
+REX_EXTERN(__imp__sub_82AC9248);
+REX_HOOK_RAW(sub_82AC9248) {
   using namespace nhl3on3::team_lobby;
   const int32_t code = ArgNumber(ctx, base, 0);
   if (code < 98) {
@@ -1045,8 +1040,8 @@ extern "C" REX_FUNC(sub_82AC9248) {
 // StoreUserRecord(record) script native. Starting Lineups stores
 // "core_Username=name|S=..|O=..|L=..|P=lock" for each local user when the
 // match starts; the local player's lock is shared with the other consoles.
-extern "C" REX_FUNC(__imp__sub_82AC92A0);
-extern "C" REX_FUNC(sub_82AC92A0) {
+REX_EXTERN(__imp__sub_82AC92A0);
+REX_HOOK_RAW(sub_82AC92A0) {
   using namespace nhl3on3::team_lobby;
   const std::string record = ArgString(ctx, base, 0);
   std::string message;

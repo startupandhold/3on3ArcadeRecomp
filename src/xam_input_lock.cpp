@@ -9,18 +9,13 @@
 #include <cstdint>
 #include <mutex>
 
-#include <rex/cvar.h>
-#include <rex/ppc/func.h>
+#include <rex/ppc/hook.h>
 
 #include "nhl3on3_chat_keyboard.h"
+#include "nhl3on3_config.h"
 #include "nhl3on3_display.h"
 #include "nhl3on3_remote_pad.h"
 #include "runtime_export.h"
-
-REXCVAR_DEFINE_INT32(player_slot, 0, "NHL3on3/Input",
-                     "Local player slot (0-3) the first controller plays as; whatever "
-                     "would be on that slot moves to slot 0")
-    .range(0, 3);
 
 namespace {
 
@@ -35,7 +30,7 @@ constexpr uint32_t kErrorEmpty = 0x10D2;
 constexpr uint32_t kKeystrokeUserIndexOffset = 6;
 
 uint32_t SwapSlot(uint32_t user_index) {
-  const uint32_t slot = uint32_t(REXCVAR_GET(player_slot));
+  const uint32_t slot = uint32_t(NHL3_CFG(player_slot));
   if (user_index == 0) {
     return slot;
   }
@@ -68,7 +63,7 @@ void CallPhysical(const nhl3on3::GuestFunc& original, PPCContext& ctx, uint8_t* 
 }  // namespace
 
 // (user_index, flags, X_INPUT_CAPABILITIES*)
-extern "C" REX_FUNC(__imp__XamInputGetCapabilities) {
+REX_HOOK_RAW(__imp__XamInputGetCapabilities) {
   static const auto original = nhl3on3::ResolveRuntimeExport("__imp__XamInputGetCapabilities");
   std::lock_guard lock(g_input_mutex);
   if ((ctx.r4.u32 & kFlagKeyboard) && nhl3on3::chat_keyboard::GetCapabilities(base, ctx.r5.u32)) {
@@ -84,7 +79,7 @@ extern "C" REX_FUNC(__imp__XamInputGetCapabilities) {
 }
 
 // (user_index, flags, X_INPUT_STATE*)
-extern "C" REX_FUNC(__imp__XamInputGetState) {
+REX_HOOK_RAW(__imp__XamInputGetState) {
   static const auto original = nhl3on3::ResolveRuntimeExport("__imp__XamInputGetState");
   nhl3on3::NotePadRead();
   std::lock_guard lock(g_input_mutex);
@@ -101,7 +96,7 @@ extern "C" REX_FUNC(__imp__XamInputGetState) {
 }
 
 // (user_index, reserved, X_INPUT_VIBRATION*). Remote controllers have no rumble.
-extern "C" REX_FUNC(__imp__XamInputSetState) {
+REX_HOOK_RAW(__imp__XamInputSetState) {
   static const auto original = nhl3on3::ResolveRuntimeExport("__imp__XamInputSetState");
   std::lock_guard lock(g_input_mutex);
   if ((ctx.r3.u32 & 0xFF) != kUserIndexAny && remote_pad::Drives(ctx.r3.u32)) {
@@ -113,7 +108,7 @@ extern "C" REX_FUNC(__imp__XamInputSetState) {
 
 // (DWORD* user_index, flags, X_INPUT_KEYSTROKE*). On success the user index is
 // written back through the pointer and into the keystroke.
-extern "C" REX_FUNC(__imp__XamInputGetKeystrokeEx) {
+REX_HOOK_RAW(__imp__XamInputGetKeystrokeEx) {
   static const auto original = nhl3on3::ResolveRuntimeExport("__imp__XamInputGetKeystrokeEx");
   std::lock_guard lock(g_input_mutex);
   uint8_t* user_index = ctx.r3.u32 ? base + ctx.r3.u32 : nullptr;

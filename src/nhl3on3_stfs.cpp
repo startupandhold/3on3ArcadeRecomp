@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 namespace nhl3on3 {
 namespace {
@@ -229,7 +229,13 @@ void InstallTextFont(const fs::path& game_dir) {
                            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
                            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
                            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
-                           "/usr/share/fonts/TTF/LiberationSans-Regular.ttf"}) {
+                           "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+                           "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                           "/usr/share/fonts/liberation2/LiberationSans-Regular.ttf",
+                           "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                           "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                           "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                           "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"}) {
     sources.push_back(path);
   }
 #endif

@@ -19,36 +19,6 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
-REXCVAR_DEFINE_BOOL(vr, false, "NHL3on3/VR",
-                    "Play in a VR headset through OpenXR (Windows): matches in 3D on a "
-                    "tabletop rink, menus on a virtual screen. Needs an OpenXR runtime "
-                    "(Virtual Desktop's VDXR, SteamVR or Oculus) and about 120 FPS: each eye "
-                    "gets every other frame")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-
-REXCVAR_DEFINE_DOUBLE(vr_scale, 0.01, "NHL3on3/VR",
-                      "Size of the rink: metres per game unit (at 0.01 the rink is roughly "
-                      "a metre long)");
-
-REXCVAR_DEFINE_DOUBLE(vr_table_distance, 0.75, "NHL3on3/VR",
-                      "How far in front of you the centre of the rink is, in metres");
-
-REXCVAR_DEFINE_DOUBLE(vr_table_height, 0.5, "NHL3on3/VR",
-                      "How far below your eyes the ice is, in metres");
-
-REXCVAR_DEFINE_DOUBLE(vr_screen_distance, 2.0, "NHL3on3/VR",
-                      "Distance to the virtual screen for menus, in metres");
-
-REXCVAR_DEFINE_DOUBLE(vr_screen_width, 2.4, "NHL3on3/VR",
-                      "Width of the virtual screen for menus, in metres");
-
-REXCVAR_DEFINE_DOUBLE(vr_hud_scale, 0.5, "NHL3on3/VR",
-                      "Width of the in-match HUD as a fraction of the view");
-
-REXCVAR_DEFINE_INT32(vr_frame_lag, 1, "NHL3on3/VR",
-                     "How many frames after its camera is set the game shows a frame (0-2). "
-                     "Wrong, the rink swims as you move your head; F9 cycles it while playing");
-
 #if !defined(_WIN32)
 
 namespace nhl3on3::vr {
@@ -882,13 +852,13 @@ void RunFrame() {
         projection.views = projection_views.data();
         layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
       } else if (ok) {
-        const float width = float(REXCVAR_GET(vr_screen_width));
+        const float width = float(NHL3_CFG(vr_screen_width));
         quad.space = g_xr.local;
         quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         quad.subImage.swapchain = g_xr.screen.handle;
         quad.subImage.imageRect = {{0, 0}, {g_xr.screen.width, g_xr.screen.height}};
         quad.pose.orientation.w = 1.0f;
-        quad.pose.position = {0.0f, 0.0f, -float(REXCVAR_GET(vr_screen_distance))};
+        quad.pose.position = {0.0f, 0.0f, -float(NHL3_CFG(vr_screen_distance))};
         quad.size = {width, width * 9.0f / 16.0f};
         layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
       }
@@ -983,15 +953,15 @@ void XrThread() {
 namespace nhl3on3::vr {
 
 bool Enabled() {
-  static const bool enabled = REXCVAR_GET(vr);
+  static const bool enabled = NHL3_CFG(vr);
   return enabled;
 }
 
 void TableTransform(float& scale, float centre[3]) {
-  scale = float(std::clamp(REXCVAR_GET(vr_scale), 0.0005, 1.0));
+  scale = float(std::clamp(NHL3_CFG(vr_scale), 0.0005, 1.0));
   centre[0] = 0.0f;
-  centre[1] = -float(REXCVAR_GET(vr_table_height));
-  centre[2] = -float(REXCVAR_GET(vr_table_distance));
+  centre[1] = -float(NHL3_CFG(vr_table_height));
+  centre[2] = -float(NHL3_CFG(vr_table_distance));
 }
 
 bool FrameEye(EyeView& out) {
@@ -1049,7 +1019,7 @@ void InstallPresenterHook() {
     REXLOG_ERROR("VR: couldn't hook the presenter; VR is off");
     return;
   }
-  g_lag.store(std::clamp(REXCVAR_GET(vr_frame_lag), 0, 2));
+  g_lag.store(std::clamp(NHL3_CFG(vr_frame_lag), 0, 2));
   REXLOG_INFO("VR: on, starting OpenXR (frame lag {}; F9 cycles it)", g_lag.load());
   std::thread(XrThread).detach();
 }
@@ -1096,7 +1066,7 @@ void HudSqueeze(float& x, float& y) {
   }
   // The frame spans the eye's view window, so 16:9 HUD proportions need
   // y = x * (tan_x / tan_y) * 9 / 16.
-  x = float(std::clamp(REXCVAR_GET(vr_hud_scale), 0.1, 1.0));
+  x = float(std::clamp(NHL3_CFG(vr_hud_scale), 0.1, 1.0));
   y = std::min(1.0f, x * tan_x / tan_y * 9.0f / 16.0f);
 }
 

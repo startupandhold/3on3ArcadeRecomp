@@ -1,184 +1,196 @@
 // nhl3on3 - ReXGlue Recompiled Project
 //
-// Customize your app by overriding virtual hooks from rex::ReXApp.
+// The title app: finds and prepares the game files, and sets this project's
+// defaults for the SDK's settings.
 
 #pragma once
 
-#include <cstdio>
 #include <cstdlib>
-#include <functional>
-#include <optional>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
 #include <string_view>
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
-#include <rex/rex_app.h>
-#include <rex/runtime.h>
-#include <rex/system/gpu_plugin.h>
-#include <rex/ui/keybinds.h>
-#include <rex/ui/window.h>
+#include <rex/app/title_app.h>
+#include <rex/filesystem/file_system_provider.h>
+#include <rex/logging/log_category.h>
+#include <rex/path_settings.h>
+#include <rex/platform/file.h>
+#include <rex/result.h>
+#include <rex/settings_registry.h>
 
+#include "generated/default/nhl3on3_init.h"
 #include "nhl3on3_chat_keyboard.h"
+#include "nhl3on3_config.h"
 #include "nhl3on3_display.h"
+#include "nhl3on3_guest.h"
+#include "nhl3on3_native_renderer.h"
+#ifdef NHL3ON3_HAS_SDK_INTERNALS
+#include "nhl3on3_xenos_hlsl.h"
+#endif
+#include "nhl3on3_roster.h"
 #include "nhl3on3_settings.h"
 #include "nhl3on3_stfs.h"
-#include "nhl3on3_roster.h"
 #include "nhl3on3_ui_patch.h"
-#include <rex/system/xmemory.h>
 
-class Nhl3on3App : public rex::ReXApp {
+namespace nhl3on3 {
+
+// Set by main when --game is given, before the SDK sees the command line.
+inline std::string& PendingGameArg() {
+  static std::string value;
+  return value;
+}
+
+}  // namespace nhl3on3
+
+class Nhl3on3App : public rex::app::TitleApp {
  public:
-  using rex::ReXApp::ReXApp;
+  Nhl3on3App() : TitleApp("nhl3on3", kPPCImageConfig) {}
 
-  static std::unique_ptr<rex::ui::WindowedApp> Create(
-      rex::ui::WindowedAppContext& ctx) {
-    return std::unique_ptr<Nhl3on3App>(new Nhl3on3App(ctx, "nhl3on3",
-        PPCImageConfig));
+ protected:
+  rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
+    nhl3on3::RegisterConfig(settings);
+    display_guard_ = nhl3on3::ConfigureDisplay();
+    native_guard_ = nhl3on3::native::ConfigureNativeRenderer();
+
+    // Full XBLA license instead of the trial (same as Xenia's license_mask=1).
+    SetDefault(settings, "kernel.license_mask", "1");
+
+    // RecompLauncher keeps saves, settings, caches and logs in its data folder.
+    if (const char* data = std::getenv("RECOMPLAUNCHER_DATA"); data && *data) {
+      SetDefault(settings, "app.root", data);
+      SetDefault(settings, "app.cache_root", (std::filesystem::path(data) / "cache").string());
+    }
+
+    // Steam Deck sessions are fullscreen; gamescope already owns the display.
+    if (const char* deck = std::getenv("SteamDeck"); deck && deck[0] == '1') {
+      SetDefault(settings, "ui.fullscreen", "true");
+    }
+
+    // --game is a file or a folder. Without it, look for game/ (installed
+    // layout) or game/extracted/ (dev checkout) beside the executable or in
+    // any parent.
+    std::filesystem::path root;
+    if (!nhl3on3::PendingGameArg().empty()) {
+      root = ResolveGamePath(std::filesystem::path(nhl3on3::PendingGameArg()));
+    } else {
+      root = FindGameRoot();
+    }
+    SetDefault(settings, "title.game_root",
+               (root.empty() ? rex::platform::GetExecutableFolder() / "game" : root).string());
+    return rex::Ok();
   }
 
-  // Settings come from nhl3on3.toml beside the executable (written by the
-  // launcher) unless a config path was given.
-  //
-  // Without --game_data_root, look for game/ (installed layout) or
-  // game/extracted/ (dev checkout) beside the executable or in any parent.
-  void OnConfigurePaths(rex::PathConfig& paths) override {
-    if (paths.config_path.empty()) {
-      paths.config_path = rex::filesystem::GetExecutableFolder() / "nhl3on3.toml";
+  rex::Result<void> OnInit() override {
+    nhl3on3::SetConfigPath(REX_PATHS().config_file.Get());
+    nhl3on3::chat_keyboard::Attach(GetUI());
+    nhl3on3::SetUI(&GetUI());
+#ifdef NHL3ON3_HAS_SDK_INTERNALS
+    if (const char* dir = std::getenv("NHL3_XENOS_SELFTEST")) {
+      nhl3on3::native::SelfTest(dir);
     }
-    nhl3on3::SetConfigPath(paths.config_path);
-    if (!paths.game_data_root.empty()) {
-      return;
+#endif
+    return TitleApp::OnInit();
+  }
+
+  void OnShutdown() override {
+    nhl3on3::native::Shutdown();
+    nhl3on3::SetUI(nullptr);
+    nhl3on3::chat_keyboard::Detach();
+    TitleApp::OnShutdown();
+  }
+
+  rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
+    nhl3on3::SetTitle(&title);
+    return TitleApp::OnTitleLaunch(title);
+  }
+
+  void OnStop() override {
+    TitleApp::OnStop();
+    nhl3on3::SetTitle(nullptr);
+  }
+
+  // A game/ folder holding the Xbox 360 package instead of the extracted
+  // files is unpacked here, on first launch, and the front-end mod is
+  // applied. Runs before the runtime opens the game files; the folder itself
+  // is mounted afterwards, as title.game_root says.
+  rex::Result<std::shared_ptr<rex::filesystem::IFileSystemProvider>> CreateGameSource() override {
+    std::filesystem::path root;
+    if (auto found = rex::GetSettingsRegistry().Find("title.game_root")) {
+      root = (*found)->GetText();
     }
     std::error_code ec;
-    for (auto dir = rex::filesystem::GetExecutableFolder(); !dir.empty();
-         dir = dir.parent_path()) {
+    if (!root.empty() && !std::filesystem::is_regular_file(root / "default.xex", ec)) {
+      nhl3on3::ExtractGamePackage(root);
+    }
+    nhl3on3::ApplyUiPatches(root);
+    nhl3on3::ApplyRoster(root);
+    nhl3on3::InstallTextFont(root);
+    REXLOG_INFO("[game] saves in {}", REX_PATHS().user_root.Get().string());
+    return rex::Ok(std::shared_ptr<rex::filesystem::IFileSystemProvider>{});
+  }
+
+ private:
+  rex::ScopeGuard display_guard_;
+  rex::ScopeGuard native_guard_;
+
+  static std::filesystem::path ResolveGamePath(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(path, ec)) {
+      return path.parent_path();
+    }
+    if (std::filesystem::is_regular_file(path / "default.xex", ec) || HasGamePackage(path)) {
+      return path;
+    }
+    if (std::filesystem::is_regular_file(path / "extracted" / "default.xex", ec)) {
+      return path / "extracted";
+    }
+    return path;
+  }
+
+  static std::filesystem::path FindGameRoot() {
+    std::error_code ec;
+    for (auto dir = rex::platform::GetExecutableFolder(); !dir.empty(); dir = dir.parent_path()) {
       for (const auto& candidate : {dir / "game", dir / "game" / "extracted"}) {
         if (std::filesystem::is_regular_file(candidate / "default.xex", ec)) {
-          paths.game_data_root = candidate;
-          return;
+          return candidate;
+        }
+        // An STFS package dropped in game/ is unpacked on first launch.
+        if (candidate.filename() == "game" && HasGamePackage(candidate)) {
+          return candidate;
         }
       }
       if (dir == dir.parent_path()) {
         break;
       }
     }
+    return {};
   }
 
-  // A game/ folder holding the Xbox 360 package instead of the extracted
-  // files is unpacked here, on first launch (logging is up by now), and the
-  // front-end mod is applied. OnPreSetup runs earlier, before this.
-  std::optional<rex::PathConfig> OnFinalizePaths(
-      const rex::PathConfig& defaults, std::function<void(rex::PathConfig)>) override {
-    rex::PathConfig paths = defaults;
+  static bool HasGamePackage(const std::filesystem::path& game_dir) {
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(paths.game_data_root / "default.xex", ec)) {
-      const auto game_dir = paths.game_data_root.empty()
-                                ? rex::filesystem::GetExecutableFolder() / "game"
-                                : paths.game_data_root;
-      if (nhl3on3::ExtractGamePackage(game_dir)) {
-        paths.game_data_root = game_dir;
+    if (!std::filesystem::is_directory(game_dir, ec)) return false;
+    for (const auto& item : std::filesystem::directory_iterator(game_dir, ec)) {
+      if (!item.is_regular_file(ec) || item.file_size(ec) < 0x10000) continue;
+      std::ifstream in(item.path(), std::ios::binary);
+      char magic[4]{};
+      if (in.read(magic, 4) && (std::memcmp(magic, "CON ", 4) == 0 ||
+                                std::memcmp(magic, "LIVE", 4) == 0 ||
+                                std::memcmp(magic, "PIRS", 4) == 0)) {
+        return true;
       }
     }
-    nhl3on3::ApplyUiPatches(paths.game_data_root);
-    nhl3on3::ApplyRoster(paths.game_data_root);
-    nhl3on3::InstallTextFont(paths.game_data_root);
-    REXLOG_INFO("[game] saves in {}", paths.user_data_root.string());
-    return paths;
+    return false;
   }
 
-  void OnPreSetup(rex::RuntimeConfig& config) override {
-    // Full XBLA license instead of the trial (same as Xenia's license_mask=1).
-    SetDefaultFlag("license_mask", "1");
-
-    if (config.gpu_plugin.empty()) {
-      config.gpu_plugin = "xenos";
-    }
-    // GPU cvars are registered by the plugin, so load it here (the base class
-    // skips loading when config.graphics is already set) and then adjust them.
-    if (!config.graphics) {
-      config.graphics = rex::system::LoadGpuPlugin(config.gpu_plugin);
-    }
-    // The game's UI font and HUD textures use fetch constants with the
-    // "invalid" type bits; strict checking skips those draws, leaving menus,
-    // scoreboard and pause screen without text.
-    SetDefaultFlag("gpu_allow_invalid_fetch_constants", "true");
-    // Dynamic (TrueType) text is stamped into the glyph cache on the GPU and
-    // then read by the CPU, so resolves must reach guest memory before the
-    // CPU continues; the delayed "fast"/"some" modes still lose glyphs.
-    // Without it popups, the legal screen and the copyright line are blank or
-    // scrambled (seen on D3D12).
-    SetDefaultFlag("readback_resolve", "full");
-    // use_fuzzy_alpha_epsilon stays off: its epsilon lets fully transparent
-    // texels pass the alpha test, drawing white and magenta specks around
-    // every HUD and menu sprite (jerseys, scoreboard, pause frame). The score
-    // digits draw steadily without it.
-    nhl3on3::ConfigureDisplay();
-  }
-
-  // NHL3ON3_DUMP_IMAGE=1: write the decrypted, decompressed guest image to
-  // guest_image_dump.bin beside the executable and exit without booting.
-  // Offline RE tools (tools/find_missing_indirect_targets.py) scan this file.
-  void OnPostSetup() override {
-    const char* dump = std::getenv("NHL3ON3_DUMP_IMAGE");
-    if (!dump || !*dump) {
-      return;
-    }
-    const auto* img = runtime()->memory()->TranslateVirtual<const uint8_t*>(
-        static_cast<uint32_t>(PPCImageConfig.image_base));
-    const auto out = rex::filesystem::GetExecutableFolder() / "guest_image_dump.bin";
-    if (std::FILE* f = std::fopen(out.string().c_str(), "wb")) {
-      std::fwrite(img, 1, PPCImageConfig.image_size, f);
-      std::fclose(f);
-      std::fprintf(stderr, "[img-dump] wrote %llu bytes -> %s\n",
-                   static_cast<unsigned long long>(PPCImageConfig.image_size),
-                   out.string().c_str());
-    }
-    std::_Exit(0);
-  }
-
-  void OnCreateDialogs(rex::ui::ImGuiDrawer*) override {
-    nhl3on3::chat_keyboard::Attach(app_context(), window());
-  }
-
- private:
-  // F11 or Alt+Enter toggles fullscreen; other keys go to the SDK's overlay
-  // binds (F3, F4, Backtick, ...) as in rex::ReXApp::OnKeyDown.
-  void OnKeyDown(rex::ui::KeyEvent& e) override {
-    const auto key = e.virtual_key();
-    if (key == rex::ui::VirtualKey::kF11 ||
-        (key == rex::ui::VirtualKey::kReturn && e.is_alt_pressed())) {
-      if (!e.prev_state() && window()) {
-        rex::cvar::SetFlagByName("fullscreen", window()->IsFullscreen() ? "false" : "true");
-      }
-      e.set_handled(true);
-      return;
-    }
-    rex::ui::ProcessKeyEvent(e);
-  }
-
-  // The mouse is unused in game, so its cursor is hidden while fullscreen.
-  // Entering or leaving fullscreen resizes the window.
-  void OnWindowResized(uint32_t, uint32_t) override { UpdateCursor(); }
-  void OnWindowFocusChanged(bool) override { UpdateCursor(); }
-
-  void UpdateCursor() {
-    if (auto* w = window()) {
-      using Visibility = rex::ui::Window::CursorVisibility;
-      const auto wanted = w->IsFullscreen() ? Visibility::kHidden : Visibility::kVisible;
-      if (w->GetCursorVisibility() != wanted) {
-        w->SetCursorVisibility(wanted);
-      }
-    }
-  }
-
-  // Changes a cvar's default without overriding a value from the command line
-  // or config file.
-  static void SetDefaultFlag(std::string_view name, std::string_view value) {
-    // Not HasNonDefaultValue: a setting explicitly set to the default value
-    // (e.g. use_fuzzy_alpha_epsilon = false) must stay that way.
-    if (rex::cvar::GetFlagSource(name) == rex::cvar::Source::kDefault) {
-      rex::cvar::SetFlagByName(name, value);
+  // Sets a default at the title layer, which a value from the config file, the
+  // environment or the command line overrides.
+  static void SetDefault(rex::SettingsRegistry& settings, std::string_view name,
+                         std::string_view value) {
+    if (auto set = settings.SetText(rex::SettingLayer::kTitle, name, value); !set) {
+      REXLOG_WARN("[config] could not default {} to {}", name, value);
     }
   }
 };

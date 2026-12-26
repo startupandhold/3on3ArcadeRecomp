@@ -256,34 +256,34 @@ registers = ["r3"]
 [[midasm_hook]]
 name = "Nhl3on3LocalizeLookupHook"
 address = 0x82AC400C
-registers = ["r1"]
+registers = ["ctx"]
 
 [[midasm_hook]]
 name = "Nhl3on3LocalizeConvertHook"
 address = 0x82AC4014
-registers = ["r1"]
+registers = ["ctx"]
 
 [[midasm_hook]]
 name = "Nhl3on3LocalizeLookupHook"
 address = 0x82AC408C
-registers = ["r1"]
+registers = ["ctx"]
 
 [[midasm_hook]]
 name = "Nhl3on3LocalizeConvertHook"
 address = 0x82AC4094
-registers = ["r1"]
+registers = ["ctx"]
 
 # Online diagnostics (--guest_log): the LobbyApi reply loop in sub_8278C2A0 and
 # the 'logn' status query in sub_8278AF88, which reads the persona at +6132.
 [[midasm_hook]]
 name = "Nhl3on3LobbyReplyHook"
 address = 0x8278C40C
-registers = ["r1", "r31"]
+registers = ["ctx", "r31"]
 
 [[midasm_hook]]
 name = "Nhl3on3LobbyReplyClaimedHook"
 address = 0x8278C4E8
-registers = ["r1", "r3"]
+registers = ["ctx", "r3"]
 
 [[midasm_hook]]
 name = "Nhl3on3LobbyPersonaHook"

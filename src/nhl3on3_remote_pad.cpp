@@ -8,6 +8,7 @@
 // wrapping around) are dropped.
 
 #include "nhl3on3_remote_pad.h"
+#include "nhl3on3_config.h"
 
 #include <array>
 #include <chrono>
@@ -27,14 +28,7 @@
 #include <unistd.h>
 #endif
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-
-REXCVAR_DEFINE_INT32(remote_pad_port, 0, "NHL3on3/Input",
-                     "UDP port to accept controllers from tools/remote_pad.py (0 = off); "
-                     "each one drives the player slot it names")
-    .range(0, 65535)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+#include <rex/logging/log_category.h>
 
 namespace nhl3on3::remote_pad {
 namespace {
@@ -249,7 +243,7 @@ void Listen(uint16_t port) {
 void StartListener() {
   static std::once_flag once;
   std::call_once(once, [] {
-    const int32_t port = REXCVAR_GET(remote_pad_port);
+    const int32_t port = NHL3_CFG(remote_pad_port);
     if (port > 0) {
       std::thread(Listen, uint16_t(port)).detach();
     }

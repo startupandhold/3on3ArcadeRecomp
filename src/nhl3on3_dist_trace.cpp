@@ -10,6 +10,7 @@
 //                                                returns the frame number
 // Slot types: 0/2/3 carry data, 1 means "unchanged" (no data).
 
+#include <format>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -22,54 +23,18 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include <fmt/format.h>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
-#include <rex/ppc/context.h>
-#include <rex/ppc/func.h>
+#include <rex/logging/log_category.h>
+#include <rex/ppc/hook.h>
 
 #include "nhl3on3_lockstep_relay.h"
 #include "nhl3on3_team_lobby.h"
+#include "nhl3on3_config.h"
 
 namespace relay = nhl3on3::lockstep_relay;
 
-REXCVAR_DECLARE(int32_t, team_play);
-
 bool Nhl3on3RankedSearch();
 int Nhl3on3GameConsoles();
-
-REXCVAR_DEFINE_INT32(dist_trace, 0, "NHL3on3/Debug",
-                     "Log every Nth lockstep input frame sent and received (0 = off)")
-    .range(0, 100000);
-
-REXCVAR_DEFINE_INT32(dist_trace_bytes, 48, "NHL3on3/Debug",
-                     "Bytes of each input blob to dump in the dist trace")
-    .range(0, 256);
-
-REXCVAR_DEFINE_INT32(dist_mode, 0, "NHL3on3/Debug",
-                     "Force the match's lockstep mode when the dist module is built "
-                     "(3 = 12-slot multi-console module, 6 = normal 1v1; 0 = game's choice)")
-    .range(0, 16);
-
-REXCVAR_DEFINE_INT32(goalie_test, -1, "NHL3on3/Debug",
-                     "Experiment: the first player on this side (0 = blue, 1 = red) plays "
-                     "goalie. Every console in the match must use the same value; -1 = off")
-    .range(-1, 1);
-
-REXCVAR_DEFINE_BOOL(goalie_camera, false, "NHL3on3/Debug",
-                    "Use the Be-A-Pro goalie cameras (Goalie Low/High) when this console "
-                    "controls a goalie; false keeps the normal game camera");
-
-REXCVAR_DEFINE_STRING(goalie_cam_tune, "64=23", "NHL3on3/Debug",
-                      "Overrides for the camera behind a human goalie, as byte offset=value "
-                      "pairs separated by ',' (64 = centre ice to the boards behind the "
-                      "camera, stock 30); empty = stock");
-
-REXCVAR_DEFINE_STRING(goalie_cam_pose, "", "NHL3on3/Debug",
-                      "Added to the goalie camera's final pose as six numbers separated by "
-                      "',' (position x, y, z, then three angles in degrees, in the order "
-                      "the '[camera] goalie pose' log line shows)");
 
 extern "C" {
 REX_FUNC(__imp__sub_827582E8);
@@ -96,10 +61,10 @@ void Store32(uint8_t* base, uint32_t address, uint32_t value) {
 }
 
 std::string Hex(const uint8_t* base, uint32_t address, uint32_t length) {
-  const uint32_t shown = std::min<uint32_t>(length, uint32_t(REXCVAR_GET(dist_trace_bytes)));
+  const uint32_t shown = std::min<uint32_t>(length, uint32_t(NHL3_CFG(dist_trace_bytes)));
   std::string out;
   for (uint32_t i = 0; i < shown; ++i) {
-    fmt::format_to(std::back_inserter(out), "{:02X}", base[address + i]);
+    std::format_to(std::back_inserter(out), "{:02X}", base[address + i]);
   }
   if (shown < length) {
     out += "..";
@@ -127,7 +92,7 @@ void LogMode(const uint8_t* base, uint32_t dist) {
 }
 
 bool ShouldLog(uint32_t frame) {
-  const int every = REXCVAR_GET(dist_trace);
+  const int every = NHL3_CFG(dist_trace);
   return every > 0 && frame % uint32_t(every) == 0;
 }
 
@@ -138,14 +103,14 @@ bool ShouldLog(uint32_t frame) {
 // multi module); later peers find the slot taken and are ignored.
 // The game always picks the 2-console mode 6; a team play match with 3 or
 // more consoles in the session (session+224) needs mode 3 instead.
-extern "C" REX_FUNC(sub_82519D08) {
+REX_HOOK_RAW(sub_82519D08) {
   const uint32_t slot = ctx.r3.u32, dist = ctx.r4.u32;
   const uint32_t game_mode = ctx.r5.u32;
   const uint32_t session = Load32(base, 0x8317A710);
   const int32_t consoles =
       std::max<int32_t>(session ? int8_t(base[session + 224]) : 0, Nhl3on3GameConsoles());
-  int32_t forced = REXCVAR_GET(dist_mode);
-  if (forced <= 0 && REXCVAR_GET(team_play) >= 3 && !Nhl3on3RankedSearch() && consoles >= 3) {
+  int32_t forced = NHL3_CFG(dist_mode);
+  if (forced <= 0 && NHL3_CFG(team_play) >= 3 && !Nhl3on3RankedSearch() && consoles >= 3) {
     forced = 3;
   }
   if (forced > 0) {
@@ -161,14 +126,14 @@ extern "C" REX_FUNC(sub_82519D08) {
                 consoles, session ? int8_t(base[session + 224]) : -1, Nhl3on3GameConsoles(),
                 Nhl3on3RankedSearch(), int32_t(game_mode), int32_t(mode));
   }
-  if (REXCVAR_GET(dist_trace) > 0 || REXCVAR_GET(dist_mode) > 0) {
+  if (NHL3_CFG(dist_trace) > 0 || NHL3_CFG(dist_mode) > 0) {
     const uint32_t users = Load32(base, 0x8317D498);
     REXLOG_INFO("[dist] module for dist {:08X} mode {} (game chose {}, settings {:02X} {:02X} "
                 "{:02X}, users+168 {}): {}; dist slot {} of {} multi {:X}",
                 dist, int32_t(mode), int32_t(game_mode), base[0x82FB6008], base[0x82FB6009],
                 base[0x82FB600A], users ? int32_t(Load32(base, users + 168)) : -1,
-                existing ? fmt::format("ignored, module {:08X} exists", existing)
-                         : fmt::format("created {:08X}", slot ? Load32(base, slot) : 0),
+                existing ? std::format("ignored, module {:08X} exists", existing)
+                         : std::format("created {:08X}", slot ? Load32(base, slot) : 0),
                 int32_t(Load32(base, dist + 1124)), int32_t(Load32(base, dist + 1128)),
                 Load32(base, dist + 1136));
   }
@@ -205,8 +170,8 @@ void TraceGameModeState(const char* name, const PPCContext& entry, const uint8_t
 
 #define GAME_MODE_STATE_WRITER(name)                                           \
   extern "C" REX_FUNC(__imp__##name);                                          \
-  extern "C" REX_FUNC(name) {                                                  \
-    if (REXCVAR_GET(dist_trace) <= 0) {                                        \
+  REX_HOOK_RAW(name) {                                                  \
+    if (NHL3_CFG(dist_trace) <= 0) {                                        \
       __imp__##name(ctx, base);                                                \
       return;                                                                  \
     }                                                                          \
@@ -242,7 +207,7 @@ void TraceDistCall(const char* name, const uint8_t* base, uint32_t self, uint32_
   REXLOG_INFO("[dist] {}({:08X}, {:08X}, {:08X}, {:08X}) -> {:08X}{}", name, self, r4, r5, r6,
               result,
               IsGuestStack(r4) || IsGuestStack(r5)
-                  ? fmt::format("  [r4]={:08X} [r5]={:08X}", out4, out5)
+                  ? std::format("  [r4]={:08X} [r5]={:08X}", out4, out5)
                   : std::string());
 }
 
@@ -250,11 +215,11 @@ void TraceDistCall(const char* name, const uint8_t* base, uint32_t self, uint32_
 
 #define DIST_CALL(name)                                                        \
   extern "C" REX_FUNC(__imp__##name);                                          \
-  extern "C" REX_FUNC(name) {                                                  \
+  REX_HOOK_RAW(name) {                                                  \
     const uint32_t self = ctx.r3.u32, r4 = ctx.r4.u32, r5 = ctx.r5.u32,        \
                    r6 = ctx.r6.u32;                                            \
     __imp__##name(ctx, base);                                                  \
-    if (REXCVAR_GET(dist_trace) > 0) {                                         \
+    if (NHL3_CFG(dist_trace) > 0) {                                         \
       TraceDistCall(#name, base, self, r4, r5, r6, ctx.r3.u32);                \
     }                                                                          \
   }
@@ -266,8 +231,8 @@ DIST_CALL(sub_82758058)
 DIST_CALL(sub_82758098)
 DIST_CALL(sub_827580B8)
 // Dist destroy (owner, dist); logged with who tore the match down.
-extern "C" REX_FUNC(__imp__sub_82758228);
-extern "C" REX_FUNC(sub_82758228) {
+REX_EXTERN(__imp__sub_82758228);
+REX_HOOK_RAW(sub_82758228) {
   REXLOG_INFO("[dist] destroy dist {:08X} (owner {:08X}); backtrace: {}", ctx.r4.u32,
               ctx.r3.u32, Nhl3on3GuestBacktrace(ctx, base));
   relay::OnDistDestroyed(ctx.r3.u32);
@@ -275,11 +240,11 @@ extern "C" REX_FUNC(sub_82758228) {
 }
 
 // Multi setup (dist, local slot, slot count).
-extern "C" REX_FUNC(__imp__sub_827582D8);
-extern "C" REX_FUNC(sub_827582D8) {
+REX_EXTERN(__imp__sub_827582D8);
+REX_HOOK_RAW(sub_827582D8) {
   const uint32_t self = ctx.r3.u32, slot = ctx.r4.u32, count = ctx.r5.u32;
   __imp__sub_827582D8(ctx, base);
-  if (REXCVAR_GET(dist_trace) > 0) {
+  if (NHL3_CFG(dist_trace) > 0) {
     TraceDistCall("sub_827582D8", base, self, slot, count, 0, ctx.r3.u32);
   }
   relay::OnMultiSetup(self, slot, count);
@@ -289,8 +254,8 @@ extern "C" REX_FUNC(sub_827582D8) {
 constexpr uint32_t kDistInputRate = 1080;
 
 // Send window (dist, int* wait ms, int* queued); the game sends when wait <= 0.
-extern "C" REX_FUNC(__imp__sub_827591B0);
-extern "C" REX_FUNC(sub_827591B0) {
+REX_EXTERN(__imp__sub_827591B0);
+REX_HOOK_RAW(sub_827591B0) {
   const uint32_t self = ctx.r3.u32, wait = ctx.r4.u32, queued = ctx.r5.u32;
   if (relay::Carries(self)) {
     uint32_t ready = 0;
@@ -306,7 +271,7 @@ extern "C" REX_FUNC(sub_827591B0) {
     return;
   }
   __imp__sub_827591B0(ctx, base);
-  if (REXCVAR_GET(dist_trace) > 0) {
+  if (NHL3_CFG(dist_trace) > 0) {
     TraceDistCall("sub_827591B0", base, self, wait, queued, 0, ctx.r3.u32);
   }
 }
@@ -316,15 +281,15 @@ DIST_CALL(sub_82758348)  // multi reset
 DIST_CALL(sub_82758370)
 
 // Dist update: pumps the link, where stream messages are normally received.
-extern "C" REX_FUNC(__imp__sub_827586A0);
-extern "C" REX_FUNC(sub_827586A0) {
+REX_EXTERN(__imp__sub_827586A0);
+REX_HOOK_RAW(sub_827586A0) {
   const uint32_t self = ctx.r3.u32;
   const PPCContext entry = ctx;
   __imp__sub_827586A0(ctx, base);
   if (relay::Carries(self)) {
     relay::DeliverMessages(entry, base);
   }
-  if (REXCVAR_GET(dist_trace) > 0) {
+  if (NHL3_CFG(dist_trace) > 0) {
     TraceDistCall("sub_827586A0", base, self, entry.r4.u32, entry.r5.u32, entry.r6.u32,
                   ctx.r3.u32);
   }
@@ -332,8 +297,8 @@ extern "C" REX_FUNC(sub_827586A0) {
 
 // Match module control message send (module, {u32 type, u32 length, data*}):
 // "gamedata" + type + payload on the dist's 'osdk' stream. Returns 2 if sent.
-extern "C" REX_FUNC(__imp__sub_82512398);
-extern "C" REX_FUNC(sub_82512398) {
+REX_EXTERN(__imp__sub_82512398);
+REX_HOOK_RAW(sub_82512398) {
   const uint32_t module = ctx.r3.u32, message = ctx.r4.u32;
   const uint32_t dist = module ? Load32(base, module + 4) : 0;
   if (message && relay::Carries(dist)) {
@@ -352,15 +317,15 @@ DIST_CALL(sub_82758B10)
 DIST_CALL(sub_82759460)
 // Match start: arms the input poll (*0x8317A724 +8) through the network game
 // object at +8, which must exist.
-extern "C" REX_FUNC(__imp__sub_8251B280);
-extern "C" REX_FUNC(sub_8251B280) {
+REX_EXTERN(__imp__sub_8251B280);
+REX_HOOK_RAW(sub_8251B280) {
   const uint32_t self = ctx.r3.u32;
-  if (REXCVAR_GET(dist_trace) > 0 && self) {
+  if (NHL3_CFG(dist_trace) > 0 && self) {
     REXLOG_INFO("[dist] match start: net {:08X} game {:08X} +16 {:08X}", self,
                 Load32(base, self + 8), Load32(base, self + 16));
   }
   __imp__sub_8251B280(ctx, base);
-  if (REXCVAR_GET(dist_trace) > 0) {
+  if (NHL3_CFG(dist_trace) > 0) {
     const uint32_t poll = Load32(base, 0x8317A724);
     REXLOG_INFO("[dist] match start done: input poll {:08X} armed {}", poll,
                 poll ? base[poll + 8] : 0);
@@ -381,8 +346,8 @@ uint8_t LockstepFallback(const uint8_t* base) {
 
 #define LOCKSTEP_FALLBACK_WRITER(name)                                         \
   extern "C" REX_FUNC(__imp__##name);                                          \
-  extern "C" REX_FUNC(name) {                                                  \
-    if (REXCVAR_GET(dist_trace) <= 0) {                                        \
+  REX_HOOK_RAW(name) {                                                  \
+    if (NHL3_CFG(dist_trace) <= 0) {                                        \
       __imp__##name(ctx, base);                                                \
       return;                                                                  \
     }                                                                          \
@@ -416,8 +381,8 @@ uint32_t NetSetupStatus(const uint8_t* base) {
 
 #define NET_SETUP_STATUS_WRITER(name)                                          \
   extern "C" REX_FUNC(__imp__##name);                                          \
-  extern "C" REX_FUNC(name) {                                                  \
-    if (REXCVAR_GET(dist_trace) <= 0) {                                        \
+  REX_HOOK_RAW(name) {                                                  \
+    if (NHL3_CFG(dist_trace) <= 0) {                                        \
       __imp__##name(ctx, base);                                                \
       return;                                                                  \
     }                                                                          \
@@ -438,8 +403,8 @@ uint32_t NetSetupStatus(const uint8_t* base) {
 // caller passes -1. The count never equals that, the 15s wait fails, and net
 // setup status is set to 9, which runs the sim locally and then reports that
 // the opponent left. The lobby console count is the number of peers to wait for.
-extern "C" REX_FUNC(__imp__sub_8251CDF0);
-extern "C" REX_FUNC(sub_8251CDF0) {
+REX_EXTERN(__imp__sub_8251CDF0);
+REX_HOOK_RAW(sub_8251CDF0) {
   relay::DeliverMessages(ctx, base);
   const int32_t consoles = Nhl3on3GameConsoles();
   if (ctx.r4.s32 < 0 && consoles >= 2) {
@@ -451,7 +416,7 @@ extern "C" REX_FUNC(sub_8251CDF0) {
     }
     ctx.r4.s64 = uint32_t(consoles - 1);
   }
-  if (REXCVAR_GET(dist_trace) <= 0) {
+  if (NHL3_CFG(dist_trace) <= 0) {
     __imp__sub_8251CDF0(ctx, base);
     return;
   }
@@ -463,9 +428,9 @@ extern "C" REX_FUNC(sub_8251CDF0) {
   const uint32_t table = Load32(base, barrier + 4);
   std::string slots;
   for (int i = 0; table && i < 12; ++i) {
-    slots += fmt::format("{}{:X}", i ? " " : "", Load32(base, table + i * 4));
+    slots += std::format("{}{:X}", i ? " " : "", Load32(base, table + i * 4));
   }
-  const std::string state = fmt::format(
+  const std::string state = std::format(
       "count {} target {} result {} players {} link {:08X} connected {} slots [{}]",
       int32_t(Load32(base, barrier + 8)), target, ctx.r3.s32,
       session ? int8_t(base[session + 224]) : -1, module,
@@ -493,10 +458,10 @@ void LogOnChangeKeyed(const char* what, uint64_t key, const std::string& text) {
 }  // namespace
 
 // Queues a control message (queue, {u32 type, u32 length, data*}).
-extern "C" REX_FUNC(__imp__sub_8251CBA8);
-extern "C" REX_FUNC(sub_8251CBA8) {
+REX_EXTERN(__imp__sub_8251CBA8);
+REX_HOOK_RAW(sub_8251CBA8) {
   const uint32_t message = ctx.r4.u32;
-  if (REXCVAR_GET(dist_trace) > 0 && message) {
+  if (NHL3_CFG(dist_trace) > 0 && message) {
     const uint32_t length = Load32(base, message + 4), data = Load32(base, message + 8);
     REXLOG_INFO("[dist] queue message type {} len {} {}", int32_t(Load32(base, message)),
                 length, data ? Hex(base, data, length) : "-");
@@ -505,14 +470,14 @@ extern "C" REX_FUNC(sub_8251CBA8) {
 }
 
 // Sends one queued control message (module, message); 2 = sent.
-extern "C" REX_FUNC(__imp__sub_82514FE8);
-extern "C" REX_FUNC(sub_82514FE8) {
+REX_EXTERN(__imp__sub_82514FE8);
+REX_HOOK_RAW(sub_82514FE8) {
   const uint32_t message = ctx.r4.u32;
   const uint32_t type = message ? Load32(base, message) : ~0u;
   __imp__sub_82514FE8(ctx, base);
-  if (REXCVAR_GET(dist_trace) > 0) {
+  if (NHL3_CFG(dist_trace) > 0) {
     LogOnChangeKeyed("send queued message", 0,
-                     fmt::format("type {} -> {}", int32_t(type), int32_t(ctx.r3.u32)));
+                     std::format("type {} -> {}", int32_t(type), int32_t(ctx.r3.u32)));
   }
 }
 
@@ -558,13 +523,13 @@ bool g_lock_waiting = false;
 }  // namespace
 
 // Mode setup roster step (status +16); true once every session member is known.
-extern "C" REX_FUNC(__imp__sub_8251D0D0);
-extern "C" REX_FUNC(sub_8251D0D0) {
+REX_EXTERN(__imp__sub_8251D0D0);
+REX_HOOK_RAW(sub_8251D0D0) {
   const uint32_t self = ctx.r3.u32;
   const uint8_t sent_before = base[self + 4];
   g_side_assign = {};
   g_side_assign.active =
-      !sent_before && REXCVAR_GET(team_play) >= 3 && Load32(base, kMatchMode + 4) == 3;
+      !sent_before && NHL3_CFG(team_play) >= 3 && Load32(base, kMatchMode + 4) == 3;
   if (g_side_assign.active) {
     const auto now = std::chrono::steady_clock::now();
     if (!g_lock_waiting) {
@@ -587,9 +552,9 @@ extern "C" REX_FUNC(sub_8251D0D0) {
     nhl3on3::team_lobby::ClearPositions();
   }
   g_side_assign.active = false;
-  if (REXCVAR_GET(dist_trace) > 0) {
+  if (NHL3_CFG(dist_trace) > 0) {
     LogOnChangeKeyed("roster step", self,
-                     fmt::format("{:08X}: sent {} -> {}, done {}", self, sent_before,
+                     std::format("{:08X}: sent {} -> {}, done {}", self, sent_before,
                                  base[self + 4], ctx.r3.u32 & 0xFF));
   }
 }
@@ -599,12 +564,12 @@ extern "C" REX_FUNC(sub_8251D0D0) {
 // (*0x83216B34) returns from its virtual 148. Arcade never creates that
 // service, so the mode 3 roster step's 'L'/'P' attribute sets would read
 // through null; the notice is dropped instead.
-extern "C" REX_FUNC(__imp__sub_82AD0A80);
-extern "C" REX_FUNC(sub_82AD0A80) {
+REX_EXTERN(__imp__sub_82AD0A80);
+REX_HOOK_RAW(sub_82AD0A80) {
   const uint32_t root = Load32(base, 0x83216B34);
   uint32_t service = 0;
   if (root) {
-    if (PPCFunc* get = rex::runtime::ResolveIndirectFunction(
+    if (PPCFunc* get = rex::ppc::ResolveFunction(
             Load32(base, Load32(base, root) + 148))) {
       PPCContext call = ctx;
       call.r3.u64 = root;
@@ -624,11 +589,11 @@ extern "C" REX_FUNC(sub_82AD0A80) {
 }
 
 // Roster lookup (roster, member id, -1) -> index or -1.
-extern "C" REX_FUNC(__imp__sub_82512C20);
-extern "C" REX_FUNC(sub_82512C20) {
+REX_EXTERN(__imp__sub_82512C20);
+REX_HOOK_RAW(sub_82512C20) {
   const uint32_t self = ctx.r3.u32, id = ctx.r4.u32, extra = ctx.r5.u32;
   __imp__sub_82512C20(ctx, base);
-  if (REXCVAR_GET(dist_trace) > 0) {
+  if (NHL3_CFG(dist_trace) > 0) {
     const uint32_t vtable = id ? Load32(base, id) : 0;
     const uint32_t key = Load32(base, 0x82FB559C);
     std::string key_name;
@@ -636,7 +601,7 @@ extern "C" REX_FUNC(sub_82512C20) {
       key_name += char(base[key + i]);
     }
     LogOnChangeKeyed("roster lookup", (uint64_t(self) << 32) ^ id ^ (uint64_t(extra) << 20),
-                     fmt::format("{:08X} member {:08X} '{}' (default {}) -> {}; member vtable "
+                     std::format("{:08X} member {:08X} '{}' (default {}) -> {}; member vtable "
                                  "{:08X} get {:08X} set {:08X}",
                                  self, id, key_name, int32_t(extra), int32_t(ctx.r3.u32), vtable,
                                  vtable ? Load32(base, vtable + 4) : 0,
@@ -659,21 +624,21 @@ std::string GuestString(const uint8_t* base, uint32_t address) {
 }  // namespace
 
 // Session member attribute get (member, key, default) -> value.
-extern "C" REX_FUNC(__imp__sub_82B80738);
-extern "C" REX_FUNC(sub_82B80738) {
+REX_EXTERN(__imp__sub_82B80738);
+REX_HOOK_RAW(sub_82B80738) {
   const uint32_t self = ctx.r3.u32, key = ctx.r4.u32, fallback = ctx.r5.u32;
   __imp__sub_82B80738(ctx, base);
-  if (REXCVAR_GET(dist_trace) > 0 && self && Load32(base, self) == kSessionMemberVtable) {
+  if (NHL3_CFG(dist_trace) > 0 && self && Load32(base, self) == kSessionMemberVtable) {
     LogOnChangeKeyed("member get", (uint64_t(self) << 32) ^ key ^ (uint64_t(fallback) << 16),
-                     fmt::format("{:08X} '{}' ({:08X}, default {}) -> {}", self,
+                     std::format("{:08X} '{}' ({:08X}, default {}) -> {}", self,
                                  GuestString(base, key), key, int32_t(fallback),
                                  int32_t(ctx.r3.u32)));
   }
 }
 
 // Session member attribute set (member, key, value).
-extern "C" REX_FUNC(__imp__sub_82B80820);
-extern "C" REX_FUNC(sub_82B80820) {
+REX_EXTERN(__imp__sub_82B80820);
+REX_HOOK_RAW(sub_82B80820) {
   const uint32_t self = ctx.r3.u32, key = ctx.r4.u32, value = ctx.r5.u32;
   SideAssign& assign = g_side_assign;
   if (assign.active && key && key == Load32(base, kPadKey)) {
@@ -698,9 +663,9 @@ extern "C" REX_FUNC(sub_82B80820) {
   } else if (assign.active && key && key == Load32(base, kLineupKey) && self == assign.member) {
     ctx.r5.u64 = assign.lineup;
   }
-  if (REXCVAR_GET(dist_trace) > 0 && self && Load32(base, self) == kSessionMemberVtable) {
+  if (NHL3_CFG(dist_trace) > 0 && self && Load32(base, self) == kSessionMemberVtable) {
     LogOnChangeKeyed("member set", (uint64_t(self) << 32) ^ key,
-                     fmt::format("{:08X} owner {:08X} '{}' = {}; backtrace: {}", self,
+                     std::format("{:08X} owner {:08X} '{}' = {}; backtrace: {}", self,
                                  Load32(base, self + 8), GuestString(base, key), int32_t(value),
                                  Nhl3on3GuestBacktrace(ctx, base)));
   }
@@ -713,8 +678,8 @@ extern "C" REX_FUNC(sub_82B80820) {
 // 0x82066C74: G 0, LD 1, RD 2, LW 3, C 4, RW 5; arcade locks give C 4,
 // "LW" 1 and "RW" 2, and -1 is no lock. Each console adds its own players
 // first, so entry order differs between consoles; the side does not.
-extern "C" REX_FUNC(__imp__sub_82513E98);
-extern "C" REX_FUNC(sub_82513E98) {
+REX_EXTERN(__imp__sub_82513E98);
+REX_HOOK_RAW(sub_82513E98) {
   const uint32_t table = ctx.r3.u32;
   const uint32_t index = Load32(base, table + 48);
   const int32_t stock = ctx.r7.s32;
@@ -724,14 +689,14 @@ extern "C" REX_FUNC(sub_82513E98) {
   }
   REXLOG_INFO("[roster] entry #{}: side {}, r5 {}, r6 {}, position {}{}, name {:08X}, flag {}",
               index, ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, ctx.r7.s32,
-              ctx.r7.s32 != stock ? fmt::format(" (goalie, stock {})", stock) : "",
+              ctx.r7.s32 != stock ? std::format(" (goalie, stock {})", stock) : "",
               ctx.r8.u32, ctx.r9.u32 & 0xFF);
   __imp__sub_82513E98(ctx, base);
 }
 
 // Member 'P' attribute (roster, member, default) -> value; see kGoaliePad.
-extern "C" REX_FUNC(__imp__sub_82512D88);
-extern "C" REX_FUNC(sub_82512D88) {
+REX_EXTERN(__imp__sub_82512D88);
+REX_HOOK_RAW(sub_82512D88) {
   constexpr uint32_t kEntryStepStart = 0x825190B8, kEntryStepEnd = 0x825191C0;
   const uint32_t lr = uint32_t(ctx.lr);
   __imp__sub_82512D88(ctx, base);
@@ -754,12 +719,12 @@ constexpr uint32_t kCameraSettersStart = 0x8250F0B0, kCameraSettersEnd = 0x8250F
 
 bool KeepNormalCamera(const PPCContext& ctx) {
   const uint32_t lr = uint32_t(ctx.lr);
-  return !REXCVAR_GET(goalie_camera) && lr >= kCameraSettersStart && lr < kCameraSettersEnd;
+  return !NHL3_CFG(goalie_camera) && lr >= kCameraSettersStart && lr < kCameraSettersEnd;
 }
 }  // namespace
 
-extern "C" REX_FUNC(__imp__sub_823FAED8);
-extern "C" REX_FUNC(sub_823FAED8) {
+REX_EXTERN(__imp__sub_823FAED8);
+REX_HOOK_RAW(sub_823FAED8) {
   if (KeepNormalCamera(ctx)) {
     ctx.r3.u64 = 0;
     return;
@@ -767,8 +732,8 @@ extern "C" REX_FUNC(sub_823FAED8) {
   __imp__sub_823FAED8(ctx, base);
 }
 
-extern "C" REX_FUNC(__imp__sub_8250E110);
-extern "C" REX_FUNC(sub_8250E110) {
+REX_EXTERN(__imp__sub_8250E110);
+REX_HOOK_RAW(sub_8250E110) {
   if (KeepNormalCamera(ctx)) {
     ctx.r3.u64 = 0;
     return;
@@ -783,10 +748,10 @@ extern "C" REX_FUNC(sub_8250E110) {
 // against: 30, a full-size rink, which is outside the arcade rink's boards.
 constexpr uint32_t kHumanGoalieCamTables[] = {0x82FB3E28, 0x82FB3EA0, 0x82FB3F18, 0x82FB3F90};
 
-extern "C" REX_FUNC(__imp__sub_824F8B48);
-extern "C" REX_FUNC(sub_824F8B48) {
+REX_EXTERN(__imp__sub_824F8B48);
+REX_HOOK_RAW(sub_824F8B48) {
   static std::string applied;
-  const std::string tune = REXCVAR_GET(goalie_cam_tune);
+  const std::string tune = NHL3_CFG(goalie_cam_tune);
   if (tune != applied) {
     applied = tune;
     std::string_view rest = tune;
@@ -818,8 +783,8 @@ extern "C" REX_FUNC(sub_824F8B48) {
 // floats from camera +40..+60, a position (+40..+48) and three angles in
 // degrees, for the render setup (sub_82B76100). While the goalie camera
 // (type 9 or 10) is on, goalie_cam_pose is added to them and they are logged.
-extern "C" REX_FUNC(__imp__sub_82B78528);
-extern "C" REX_FUNC(sub_82B78528) {
+REX_EXTERN(__imp__sub_82B78528);
+REX_HOOK_RAW(sub_82B78528) {
   __imp__sub_82B78528(ctx, base);
   const uint32_t type = Load32(base, 0x83178600 + 36);
   if (type != 9 && type != 10) {
@@ -835,7 +800,7 @@ extern "C" REX_FUNC(sub_82B78528) {
   };
   static std::string parsed_text;
   static float offsets[6] = {};
-  const std::string text = REXCVAR_GET(goalie_cam_pose);
+  const std::string text = NHL3_CFG(goalie_cam_pose);
   if (text != parsed_text) {
     parsed_text = text;
     std::string_view rest = text;
@@ -863,8 +828,8 @@ extern "C" REX_FUNC(sub_82B78528) {
   }
 }
 
-extern "C" REX_FUNC(__imp__sub_8250F018);
-extern "C" REX_FUNC(sub_8250F018) {
+REX_EXTERN(__imp__sub_8250F018);
+REX_HOOK_RAW(sub_8250F018) {
   if (KeepNormalCamera(ctx)) {
     ctx.r3.u64 = 0;
     return;
@@ -895,9 +860,9 @@ DIST_CALL(sub_825122D0)  // module: link still connected
 
 // Online flow update while the game mode state is non-zero; with a non-zero
 // player index (+52 -> +168) and +12 clear it posts flow substate 11.
-extern "C" REX_FUNC(__imp__sub_825518A0);
-extern "C" REX_FUNC(sub_825518A0) {
-  if (REXCVAR_GET(dist_trace) > 0) {
+REX_EXTERN(__imp__sub_825518A0);
+REX_HOOK_RAW(sub_825518A0) {
+  if (NHL3_CFG(dist_trace) > 0) {
     static std::mutex mutex;
     static std::array<uint32_t, 4> last{};
     const uint32_t self = ctx.r3.u32;
@@ -943,13 +908,13 @@ GAME_MODE_STATE_WRITER(sub_82696BE0)
 GAME_MODE_STATE_WRITER(sub_82699F98)
 GAME_MODE_STATE_WRITER(sub_8269A1F8)
 
-extern "C" REX_FUNC(sub_827582E8) {
+REX_HOOK_RAW(sub_827582E8) {
   const uint32_t dist = ctx.r3.u32, data = ctx.r4.u32, length = ctx.r5.u32;
   if (relay::Carries(dist)) {
     ctx.r3.u64 = uint32_t(relay::SendInput(base, dist, 2, data, length));
     return;
   }
-  if (REXCVAR_GET(dist_trace) > 0 && dist) {
+  if (NHL3_CFG(dist_trace) > 0 && dist) {
     LogMode(base, dist);
     static uint32_t sent = 0;
     if (ShouldLog(sent++)) {
@@ -960,7 +925,7 @@ extern "C" REX_FUNC(sub_827582E8) {
   __imp__sub_827582E8(ctx, base);
 }
 
-extern "C" REX_FUNC(sub_82758F40) {
+REX_HOOK_RAW(sub_82758F40) {
   const uint32_t dist = ctx.r3.u32, types = ctx.r4.u32, datas = ctx.r5.u32,
                  lengths = ctx.r6.u32, count = ctx.r7.u32;
   // The match module sends one blob per call, in slot 0 of the arrays.
@@ -969,7 +934,7 @@ extern "C" REX_FUNC(sub_82758F40) {
                                            Load32(base, lengths)));
     return;
   }
-  if (REXCVAR_GET(dist_trace) > 0 && dist && types && datas && lengths) {
+  if (NHL3_CFG(dist_trace) > 0 && dist && types && datas && lengths) {
     LogMode(base, dist);
     static uint32_t sent = 0;
     if (ShouldLog(sent++)) {
@@ -985,7 +950,7 @@ extern "C" REX_FUNC(sub_82758F40) {
   __imp__sub_82758F40(ctx, base);
 }
 
-extern "C" REX_FUNC(sub_82758BE8) {
+REX_HOOK_RAW(sub_82758BE8) {
   const uint32_t dist = ctx.r3.u32, types = ctx.r4.u32, datas = ctx.r5.u32,
                  lengths = ctx.r6.u32;
   if (relay::Carries(dist)) {
@@ -994,18 +959,18 @@ extern "C" REX_FUNC(sub_82758BE8) {
     __imp__sub_82758BE8(ctx, base);
   }
   const int32_t frame = int32_t(ctx.r3.u32);
-  if (REXCVAR_GET(dist_trace) <= 0 || frame <= 0 || !dist || !types || !lengths ||
+  if (NHL3_CFG(dist_trace) <= 0 || frame <= 0 || !dist || !types || !lengths ||
       !ShouldLog(uint32_t(frame))) {
     return;
   }
   LogMode(base, dist);
-  std::string line = fmt::format("[dist] rx frame {}", frame);
+  std::string line = std::format("[dist] rx frame {}", frame);
   const int slots = SlotCount(base, dist);
   for (int i = 0; i < slots; ++i) {
     const uint8_t type = base[types + i];
     const uint32_t length = Load32(base, lengths + i * 4);
     const uint32_t data = datas ? Load32(base, datas + i * 4) : 0;
-    fmt::format_to(std::back_inserter(line), " | s{} t{} len {} {}", i, type, length,
+    std::format_to(std::back_inserter(line), " | s{} t{} len {} {}", i, type, length,
                    type != 1 && data && length ? Hex(base, data, length) : "-");
   }
   REXLOG_INFO("{}", line);
@@ -1023,8 +988,8 @@ extern "C" REX_FUNC(sub_82758BE8) {
 // The rulebook whistle (sub_82468E48 returning 128) and the warning presenter
 // (sub_82657F30 states 0 and 1; sub_8265E4D8 reason byte 6) stay swallowed so a
 // count that lands some other way still cannot call it.
-extern "C" REX_FUNC(__imp__sub_8239BF50);
-extern "C" REX_FUNC(sub_8239BF50) {
+REX_EXTERN(__imp__sub_8239BF50);
+REX_HOOK_RAW(sub_8239BF50) {
   __imp__sub_8239BF50(ctx, base);
   constexpr uint32_t kOffside = 0x831541E4;
   if (base[kOffside + 8] == 0 && base[kOffside + 9] == 0) {
@@ -1045,8 +1010,8 @@ extern "C" REX_FUNC(sub_8239BF50) {
 // at 0 it clears both teams and returns. Ranked queue and team play carry 0.
 // A created session carries the delayed-offside default, so the rule is
 // forced off before the tick.
-extern "C" REX_FUNC(__imp__sub_82349388);
-extern "C" REX_FUNC(sub_82349388) {
+REX_EXTERN(__imp__sub_82349388);
+REX_HOOK_RAW(sub_82349388) {
   const uint32_t game = Load32(base, 0x8314AE74);
   const uint32_t rules = game ? Load32(base, game + 26076) : 0;
   if (rules && Load32(base, rules + 16) != 0) {
@@ -1060,8 +1025,8 @@ extern "C" REX_FUNC(sub_82349388) {
   __imp__sub_82349388(ctx, base);
 }
 
-extern "C" REX_FUNC(__imp__sub_82468E48);
-extern "C" REX_FUNC(sub_82468E48) {
+REX_EXTERN(__imp__sub_82468E48);
+REX_HOOK_RAW(sub_82468E48) {
   __imp__sub_82468E48(ctx, base);
   if (ctx.r3.u32 != 128) {
     return;
@@ -1074,8 +1039,8 @@ extern "C" REX_FUNC(sub_82468E48) {
   ctx.r3.s64 = 1;
 }
 
-extern "C" REX_FUNC(__imp__sub_82657F30);
-extern "C" REX_FUNC(sub_82657F30) {
+REX_EXTERN(__imp__sub_82657F30);
+REX_HOOK_RAW(sub_82657F30) {
   const uint32_t state = ctx.r3.u32 ? Load32(base, ctx.r3.u32) : ~0u;
   if (state < 2) {
     return;
@@ -1083,8 +1048,8 @@ extern "C" REX_FUNC(sub_82657F30) {
   __imp__sub_82657F30(ctx, base);
 }
 
-extern "C" REX_FUNC(__imp__sub_8265E4D8);
-extern "C" REX_FUNC(sub_8265E4D8) {
+REX_EXTERN(__imp__sub_8265E4D8);
+REX_HOOK_RAW(sub_8265E4D8) {
   if (ctx.r3.u32 && base[ctx.r3.u32 + 29] == 6) {
     return;
   }

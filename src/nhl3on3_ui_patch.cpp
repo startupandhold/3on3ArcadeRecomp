@@ -7,13 +7,14 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <vector>
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 namespace nhl3on3 {
 namespace {
@@ -191,7 +192,7 @@ bool WriteFile(const std::filesystem::path& path, const void* data, size_t size)
 }
 
 std::string Version() {
-  return fmt::format("{:08X}", kPatchVersion);
+  return std::format("{:08X}", kPatchVersion);
 }
 
 // The patched data0.big and data0.bh, or an error message.
@@ -206,12 +207,12 @@ std::string Build(Bytes& big, Bytes& bh) {
       ++k;
     }
     if (k == directory->size()) {
-      return fmt::format("{} is missing", screen.entry);
+      return std::format("{} is missing", screen.entry);
     }
     const Entry& entry = (*directory)[k];
     auto blob = Unpack(Bytes(big.begin() + entry.offset, big.begin() + entry.offset + entry.size));
     if (!blob || blob->size() != screen.size || Crc32(*blob) != screen.crc) {
-      return fmt::format("{} is not the expected version", screen.entry);
+      return std::format("{} is not the expected version", screen.entry);
     }
     for (size_t r = 0; r < screen.run_count; ++r) {
       const Run& run = screen.runs[r];
@@ -219,7 +220,7 @@ std::string Build(Bytes& big, Bytes& bh) {
     }
     const size_t bh_entry = 16 + 16 * k;
     if (bh.size() < bh_entry + 12 || LoadBE32(bh, bh_entry) != entry.offset) {
-      return fmt::format("data0.bh does not match data0.big at {}", screen.entry);
+      return std::format("data0.bh does not match data0.big at {}", screen.entry);
     }
     const uint32_t offset = uint32_t((big.size() + 63) & ~size_t(63));
     big.resize(offset);

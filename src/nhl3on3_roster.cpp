@@ -24,8 +24,8 @@
 #include <utility>
 #include <vector>
 
-#include <rex/filesystem.h>
-#include <rex/logging.h>
+#include <rex/platform/file.h>
+#include <rex/logging/log_category.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -996,7 +996,7 @@ std::string TemplateFor(const Player& player, char group) {
 
 fs::path FindRosterJson() {
   std::error_code ec;
-  for (auto dir = rex::filesystem::GetExecutableFolder(); !dir.empty(); dir = dir.parent_path()) {
+  for (auto dir = rex::platform::GetExecutableFolder(); !dir.empty(); dir = dir.parent_path()) {
     const auto candidate = dir / "roster" / "roster.json";
     if (fs::is_regular_file(candidate, ec)) return candidate;
     if (dir == dir.parent_path()) break;

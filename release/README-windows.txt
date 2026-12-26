@@ -27,8 +27,9 @@ In game: F11 or Alt+Enter toggles fullscreen.
 Folder contents:
   nhl3on3.exe                  the game
   NHL3on3 Launcher.bat         settings launcher (runs nhl3on3_launcher.ps1)
-  rexruntime.dll, rexgpu-xenos.dll
-                               ReXGlue runtime and GPU plugin
+  rex*.dll, SDL3.dll           ReXGlue runtime, GPU plugins and SDL3
+  openxr_loader.dll            OpenXR loader, used when VR is on
+  recomplauncher.json          RecompLauncher setup
   msvcp140*.dll, vcruntime140*.dll
                                Microsoft Visual C++ runtime
   game\                        put the game here
