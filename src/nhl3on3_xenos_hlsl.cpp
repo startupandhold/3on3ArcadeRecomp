@@ -131,7 +131,17 @@ class HlslTranslator final : public ShaderTranslator {
     const bool vs = IsVertexShader();
     const Shader& shader = GetCurrentShader();
     std::string out = kPrelude;
-    out += "cbuffer XC : register(b0) { float4 fc[256]; uint4 bc[2]; uint4 lc[8]; float4 vp[2]; };\n";
+    out += "cbuffer XC : register(b0) { float4 fc[256]; uint4 bc[2]; uint4 lc[8]; float4 vp[2]; uint4 gm; float4 rs; float4 cp; };\n";
+    // gm: four bits for each texture, the components that are stored in the console's gamma, a curve
+    // of four straight lines.
+    out += "float4 xgamma(float4 c, uint slot) {\n"
+           "  uint mask = gm[slot >> 3] >> ((slot & 7) * 4) & 15;\n"
+           "  if (mask == 0) return c;\n"
+           "  float4 v = c * 255.0;\n"
+           "  float4 l = v < 64.0 ? v * 0.25 : v < 96.0 ? v * 0.5 - 16.0 : v < 192.0 ? v - 64.0 : v * 2.0 - 255.0;\n"
+           "  return float4(mask & 1 ? l.x / 255.0 : c.x, mask & 2 ? l.y / 255.0 : c.y, mask & 4 ? l.z / 255.0 : c.z,\n"
+           "                mask & 8 ? l.w / 255.0 : c.w);\n"
+           "}\n";
     for (const auto& [slot, dim] : textures_) {
       static const char* kTypes[] = {"Texture2D<float4>", "Texture2D<float4>", "Texture3D<float4>",
                                      "TextureCube<float4>"};
@@ -161,6 +171,7 @@ class HlslTranslator final : public ShaderTranslator {
           out += "  float4 i" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + ";\n";
         }
       }
+      out += "  float cut : SV_ClipDistance0;\n";
     } else {
       for (uint32_t i = 0; i < 4; ++i) {
         if (result.color_targets & (1u << i)) {
@@ -208,6 +219,9 @@ class HlslTranslator final : public ShaderTranslator {
     if (vs) {
       // Positions the guest does not transform with the viewport are in pixels.
       out += "  if (vp[1].x != 0) o_pos.xy = (o_pos.xy - vp[0].zw) / vp[0].xy;\n";
+      out += "  o_.cut = dot(cp, o_pos);\n";  // the top-down camera's roof; zeros keep everything
+      // Direct3D 9 pixel centers are at whole numbers: half a pixel to the right and down.
+      out += "  o_pos.xy += rs.xy * o_pos.w;\n";
       out += "  o_.pos = o_pos;\n";
       for (uint32_t i = 0; i < 16; ++i) {
         if (interp & (1u << i)) {
@@ -895,11 +909,27 @@ class HlslTranslator final : public ShaderTranslator {
       return;
     }
     if (in.opcode == Op::kSetTextureGradientsHorz || in.opcode == Op::kSetTextureGradientsVert) {
-      return;  // gradients are not carried yet
+      return;  // no shader of the game samples with them
     }
     Predicate(in.is_predicated, in.predicate_condition);
+    const bool lod_query = in.opcode == Op::kGetTextureComputedLOD && in.dimension == rex::xenos::FetchOpDimension::k2D;
+    if ((lod_query || in.opcode == Op::kGetTextureGradients) && !IsVertexShader() && !in.attributes.unnormalized_coordinates) {
+      const std::string c = Operand(in.operands[0]) + ".xy";
+      Line("{");
+      if (in.opcode == Op::kGetTextureGradients) {
+        Line("float2 h_ = ddx(" + c + "), v_ = ddy(" + c + "); float4 f_ = float4(h_.x, v_.x, h_.y, v_.y);");
+      } else {
+        const std::string n = std::to_string(in.operands[1].storage_index);
+        textures_[in.operands[1].storage_index] = uint32_t(in.dimension);
+        Line("float4 f_ = float4(t" + n + ".CalculateLevelOfDetailUnclamped(s" + n + ", " + c + "), 0, 0, 0);");
+      }
+      Store(in.result, "f_");
+      Line("}");
+      EndPredicate();
+      return;
+    }
     if (in.opcode != Op::kTextureFetch) {
-      EmitTranslationError("texture query fetch is not supported yet", false);
+      EmitTranslationError(("texture fetch opcode " + std::to_string(uint32_t(in.opcode)) + " is not supported yet").c_str(), false);
       Line("{ float4 f_ = 0;");
       Store(in.result, "f_");
       Line("}");
@@ -913,14 +943,12 @@ class HlslTranslator final : public ShaderTranslator {
     const std::string coords = Operand(in.operands[0]);
     Line("{");
     ++indent_;
-    const bool explicit_lod = IsVertexShader() || in.attributes.use_register_lod;
-    const std::string lod = in.attributes.use_register_lod
-                                ? "tex_lod + " + std::to_string(in.attributes.lod_bias)
-                                : std::string("0.0");
+    // The level is the sum of the computed one, the register and the bias, each if it is used.
+    const bool explicit_lod = IsVertexShader() || !in.attributes.use_computed_lod;
+    const std::string lod = (in.attributes.use_register_lod ? "tex_lod + " : "") + std::to_string(in.attributes.lod_bias);
     auto call = [&](const std::string& c) {
       return explicit_lod ? t + ".SampleLevel(" + s + ", " + c + ", " + lod + ")"
-                          : t + ".SampleBias(" + s + ", " + c + ", " +
-                                std::to_string(in.attributes.lod_bias) + ")";
+                          : t + ".SampleBias(" + s + ", " + c + ", " + lod + ")";
     };
     std::string sample;
     switch (in.dimension) {
@@ -937,9 +965,14 @@ class HlslTranslator final : public ShaderTranslator {
         }
         break;
       case rex::xenos::FetchOpDimension::k2D:
-        if (in.attributes.unnormalized_coordinates) {
+        if (in.attributes.unnormalized_coordinates || in.attributes.offset_x || in.attributes.offset_y) {
+          const std::string offset = "float2(" + std::to_string(in.attributes.offset_x) + ", " + std::to_string(in.attributes.offset_y) + ")";
+          // Copies of targets are enlarged by rs.xy, square ones (bits of rs.w) by the smaller of the two.
           Line("float tw_, th_; " + t + ".GetDimensions(tw_, th_);");
-          sample = call("(" + coords + ".xy / float2(tw_, th_))");
+          Line("if (asuint(rs.z) >> " + std::to_string(slot) + " & 1) { tw_ /= rs.x; th_ /= rs.y; }");
+          Line("if (asuint(rs.w) >> " + std::to_string(slot) + " & 1) { tw_ /= min(rs.x, rs.y); th_ /= min(rs.x, rs.y); }");
+          sample = in.attributes.unnormalized_coordinates ? call("((" + coords + ".xy + " + offset + ") / float2(tw_, th_))")
+                                                          : call("(" + coords + ".xy + " + offset + " / float2(tw_, th_))");
         } else {
           sample = call(coords + ".xy");
         }
@@ -951,7 +984,9 @@ class HlslTranslator final : public ShaderTranslator {
         sample = call("xcubedir(" + coords + ".xyz)");
         break;
     }
-    Line("float4 f_ = " + sample + ";");
+    // Colors stored in gamma are made linear after filtering, as the console does.
+    Line("float4 f_ = " + (IsVertexShader() || in.dimension == rex::xenos::FetchOpDimension::k1D
+                               ? sample : "xgamma(" + sample + ", " + std::to_string(slot) + "u)") + ";");
     Store(in.result, "f_");
     --indent_;
     Line("}");

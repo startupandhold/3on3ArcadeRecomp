@@ -128,6 +128,7 @@ class Nhl3on3App : public rex::app::TitleApp {
     nhl3on3::ApplyUiPatches(root);
     nhl3on3::ApplyRoster(root);
     nhl3on3::InstallTextFont(root);
+    nhl3on3::native::SetGameFolder(root);
     REXLOG_INFO("[game] saves in {}", REX_PATHS().user_root.Get().string());
     return rex::Ok(std::shared_ptr<rex::filesystem::IFileSystemProvider>{});
   }

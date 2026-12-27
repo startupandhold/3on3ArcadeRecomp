@@ -34,13 +34,20 @@
 #include <rex/ui/ui_system.h>
 
 #include "nhl3on3_config.h"
+#include "nhl3on3_display.h"
 #include "nhl3on3_guest.h"
+
+#if defined(NHL3ON3_HAS_SDK_INTERNALS)
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#endif
 
 #if defined(NHL3ON3_HAS_SDK_INTERNALS)
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/texture.h>
 
 #include "nhl3on3_gpu.h"
+#include "nhl3on3_shader_library.h"
 #include "nhl3on3_xenos_hlsl.h"
 #endif
 
@@ -49,6 +56,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/resource.h>
 #endif
 
 namespace nhl3on3::native {
@@ -56,6 +64,7 @@ namespace nhl3on3::native {
 namespace {
 
 std::atomic<bool> g_enabled{false};
+std::filesystem::path g_game_folder;  // set before the game starts
 
 #if defined(NHL3ON3_HAS_SDK_INTERNALS)
 
@@ -65,7 +74,7 @@ using gpu::kVertexBuffers;
 using gpu::Upload;
 
 constexpr uint32_t kMaxOffscreen = 64;
-constexpr size_t kConstantsSize = 256 * 16 + 2 * 16 + 8 * 16 + 2 * 16;  // fc, bc, lc, vp
+constexpr size_t kConstantsSize = 256 * 16 + 2 * 16 + 8 * 16 + 2 * 16 + 3 * 16;  // fc, bc, lc, vp, gm, rs, cp
 constexpr size_t kConstantsAligned = (kConstantsSize + 255) & ~size_t(255);
 
 // Guest memory is big-endian.
@@ -217,12 +226,14 @@ inline uint64_t FastHash(const void* data, size_t size) {
 namespace perf {
 enum Stage {
   kTotal, kLock, kRing, kDraw, kProgram, kTexture, kTextureHash, kConstants, kVertices, kIndices, kPipeline,
-  kDescriptors, kSamplers, kResolve, kPresent, kSwap, kFence, kPrepare, kStages
+  kDescriptors, kSamplers, kResolve, kPresent, kSwap, kFence, kPrepare, kDecode, kTextureCreate, kTextureCopy, kStages
 };
 constexpr const char* kNames[kStages] = {"total", "lock", "ring", "draw", "program", "texture", "texhash", "constants",
                                          "vertices", "indices", "pipeline", "descriptors", "samplers", "resolve",
-                                         "present", "swap", "fence", "prepare(unlocked)"};
+                                         "present", "swap", "fence", "prepare(unlocked)", "decode", "texcreate", "texcopy"};
 inline std::atomic<int64_t> ticks[kStages];
+inline std::atomic<int64_t> frame_ticks[kStages];   // of the current frame, for the slow frames' own lines
+inline std::atomic<uint32_t> frame_calls[kStages];
 inline std::atomic<uint64_t> hashed_bytes, vertex_bytes;
 inline uint64_t draws = 0;
 
@@ -259,6 +270,8 @@ struct Scope {
     if (start) {
       const int64_t now = Now(), spent = now - start;
       ticks[stage].fetch_add(spent, std::memory_order_relaxed);
+      frame_ticks[stage].fetch_add(spent, std::memory_order_relaxed);
+      frame_calls[stage].fetch_add(1, std::memory_order_relaxed);
       if (stage == kPrepare) ThisThread().prepare.fetch_add(spent, std::memory_order_relaxed);
       if (stage == kTotal || stage == kLock) {
         ThreadTimes& t = ThisThread();
@@ -289,6 +302,14 @@ inline void EndFrame(uint64_t frame) {
   }
   const int64_t ended = Now();
   times.push_back(ended - previous);
+  // A frame over 25 ms gets a line of its own: every stage's time and how often it ran.
+  std::string slow;
+  for (int s = 0; s < kStages; ++s) {
+    const double spent = double(frame_ticks[s].exchange(0)) * 1e-6;
+    const uint32_t calls = frame_calls[s].exchange(0);
+    if (spent >= 0.3) slow += std::format(" {} {:.1f} ({}x)", kNames[s], spent, calls);
+  }
+  if (ended - previous > 25'000'000) REXLOG_INFO("[perf] slow frame {}: {:.1f} ms |{}", frame, double(ended - previous) * 1e-6, slow);
   previous = ended;
   if (++frames < 120) return;
   const int64_t now = Now();
@@ -338,6 +359,7 @@ constexpr uint32_t kDepthControl = 10548;   // reg 0x2200
 constexpr uint32_t kSuModeControl = 10568;  // reg 0x2205
 constexpr uint32_t kVteControl = 10572;     // PA_CL_VTE_CNTL, reg 0x2206
 constexpr uint32_t kIndexBuffer = 12436;
+constexpr uint32_t kSurfaceInfo = 10368;    // RB_SURFACE_INFO, reg 0x2000: samples in bits 16-17 (0: 1, 1: 2, 2: 4)
 constexpr uint32_t kColorInfo = 10372;      // RB_COLOR_INFO, reg 0x2001
 constexpr uint32_t kDepthClear = 10796;     // RB_DEPTH_CLEAR, reg 0x231D
 constexpr uint32_t kColorClear = 10800;     // RB_COLOR_CLEAR, reg 0x231E
@@ -499,7 +521,10 @@ bool DecodeForDump(gpu::Format format, const std::vector<uint8_t>& in, uint32_t 
 struct Program {
   bool ok = false;
   TranslatedShader meta;
-  std::unique_ptr<gpu::Shader> shader;
+  std::shared_ptr<gpu::Shader> shader;
+  uint64_t id = 0;           // of the microcode and interpolators; the same in every run
+  bool from_library = false;  // made ahead of time
+  bool flat = false;          // pixel shader of 2D draws (ultrawide_ui_shaders)
   bool needs_patch = false;  // vertex shader: the game may bind patched copies per vertex declaration
   std::string family;        // program key of the unpatched shader this is a variant of
   bool patched = false;
@@ -719,31 +744,11 @@ class Renderer {
   }
 
   std::map<uint64_t, uint64_t> const_diffs_;
+  static constexpr size_t kShaderWords = 1024;  // read from guest memory for a shader of unknown size
+  std::vector<std::thread> precompile_threads_;
+  std::atomic<bool> precompile_stop_{false};
+  std::map<uint32_t, std::pair<uint32_t, const Program*>> last_bound_;  // shader object -> its code, its last program
   uint64_t bound_stats_[3] = {};  // used, no packet seen, not the device's shader
-
-  // Marks the dwords of `words` that belong to vertex fetch instructions.
-  static std::vector<uint8_t> VertexFetchWords(const uint32_t* words, size_t count) {
-    std::vector<uint8_t> marks(count, 0);
-    size_t code_start = count;  // control flow (2 per 3 dwords) ends where the first exec begins
-    for (size_t k = 0; (k / 2) * 3 + 2 < code_start; ++k) {
-      const size_t j = (k / 2) * 3;
-      const uint64_t d0 = __builtin_bswap32(words[j]), d1 = __builtin_bswap32(words[j + 1]),
-                     d2 = __builtin_bswap32(words[j + 2]);
-      const uint64_t cf = (k % 2 == 0) ? (d0 | (d1 & 0xFFFF) << 32) : ((d1 >> 16) | d2 << 16);
-      const uint32_t opcode = uint32_t(cf >> 44) & 0xF;
-      if (!((opcode >= 1 && opcode <= 6) || opcode == 13 || opcode == 14)) continue;
-      const uint32_t address = uint32_t(cf & 0xFFF), n = uint32_t(cf >> 12) & 7;
-      const uint32_t sequence = uint32_t(cf >> 16) & 0xFFF;
-      if (n) code_start = std::min(code_start, size_t(address) * 3);
-      for (uint32_t i = 0; i < n && i < 6; ++i) {
-        const size_t at = (size_t(address) + i) * 3;
-        if (at + 3 <= count && ((sequence >> (2 * i)) & 1) && (__builtin_bswap32(words[at]) & 0x1F) == 0) {
-          marks[at] = marks[at + 1] = marks[at + 2] = 1;
-        }
-      }
-    }
-    return marks;
-  }
 
   // The program for the vertex shader bound in the command ring: the game's own copy with the
   // vertex declaration patched in. Null (use the device shadow) when it is not `object`'s code.
@@ -785,16 +790,26 @@ class Renderer {
         REXLOG_INFO("[native] bound vs is not {:08X}: {} of {} words differ (address {:08X})", object, bad, size,
                     rs_->vs.address);
       }
-      return nullptr;
+      // Rarely the last shader in the ring is one of D3D's own. The variant this shader last had is
+      // then right, and it is compiled already.
+      const auto last = last_bound_.find(object);
+      return last != last_bound_.end() && last->second.first == ucode ? last->second.second : nullptr;
     }
     Program program;
     const std::vector<uint32_t> copy(words, words + size);
     Build(program, base, copy.data(), size, true, 0, object, ucode + offset);
+    if (program.ok && !program.from_library && !FindReady(program.id)) {
+      AppendLine("vertex_layouts.txt", VertexLayoutLine(copy.data(), size));
+    }
+    if (const char* record = Env("NHL3_RECORD_LAYOUTS")) {  // lines for nhl3on3_vertex_layouts.inc
+      std::ofstream(record, std::ios::app) << VertexLayoutLine(copy.data(), size) << "\n";
+    }
     REXLOG_INFO("[native] bound vs {:08X}: {} words, {}, stride {}, ok {}", object, size,
                 rs_->vs.address ? "in memory" : "inline", StrideOf(program), program.ok);
     ++bound_stats_[0];
     const Program* added = &programs_.emplace(key, std::move(program)).first->second;
     quick_bound_.emplace(quick, added);
+    if (added->ok) last_bound_[object] = {ucode, added};
     return added;
   }
 
@@ -889,6 +904,7 @@ class Renderer {
           if ((rs_->reg[0x2208] & 7) == 6) {  // RB_MODECONTROL: copy
             rs_->copy_seen = true;
             rs_->copy_control = rs_->reg[0x2318];
+            rs_->copy_dest_info = rs_->reg[0x231B];
             rs_->copy_depth_clear = rs_->reg[0x231D];
             rs_->copy_color_clear = rs_->reg[0x231E];
           }
@@ -1149,22 +1165,48 @@ class Renderer {
   // RB_COLOR_INFO and the viewport extent; a resolve copies it to a texture
   // keyed by its guest destination address, which texture fetches then find.
   struct RenderTarget {
+    uint32_t host_width = 0, host_height = 0;  // the size of `gpu`; width x height is the game's
     std::unique_ptr<gpu::RenderTarget> gpu;
     uint32_t width = 0, height = 0;
     bool fresh = true;  // not cleared yet
     bool pending_clear = false;  // a resolve read it; cleared before the next draw into it
     uint32_t clear_color = 0, clear_depth = 0;
     uint32_t draws = 0;  // since the last resolve
+    uint32_t samples = 1;
+    uint64_t changes = 0;  // counts draws and clears
   };
 
-  RenderTarget* GetOffscreen(const uint8_t* d, float xs, float xo, float ys, float yo) {
+  // The number of samples in an RB_SURFACE_INFO value. The game draws a match's scene with 4.
+  uint32_t SamplesOf(uint32_t surface) {
+    static const bool off = Env("NHL3_NO_MSAA") != nullptr;  // to compare
+    if (off) return 1;
+    if (!samples_[1]) {
+      for (uint32_t i = 0; i < 3; ++i) samples_[i] = gpu_->SupportedSamples(1u << i);
+      REXLOG_INFO("[native] the game's 2 and 4 samples a pixel are drawn with {} and {}", samples_[1], samples_[2]);
+    }
+    return samples_[std::min(surface >> 16 & 3, 2u)];
+  }
+
+  // The size a target is drawn at: the game's, enlarged for render_quality and, unless it is square,
+  // to the shape of the output (aspect_ratio). The large square ones are pictures the game reads back
+  // into memory (team colors), so they keep their size.
+  std::pair<uint32_t, uint32_t> HostSize(uint32_t width, uint32_t height) const {
+    if (width == height) {
+      const uint32_t scale = width >= 512 ? 1 : scale_;
+      return {width * scale, height * scale};
+    }
+    return {uint32_t(std::lround(float(width) * scale_x_)), uint32_t(std::lround(float(height) * scale_y_))};
+  }
+
+  RenderTarget* GetOffscreen(const uint8_t* d, float xs, float xo, float ys, float yo, uint32_t surface) {
+    const uint32_t samples = SamplesOf(surface);
     const uint32_t color_base = Be32(d + dev::kColorInfo) & 0xFFF;
     const uint32_t w = uint32_t(std::max(xo + std::fabs(xs) + 0.5f, 1.0f));
     const uint32_t h = uint32_t(std::max(std::fabs(yo) + std::fabs(ys) + 0.5f, 1.0f));
     if (w > 8192 || h > 8192) {
       return nullptr;
     }
-    const uint64_t key = uint64_t(color_base) | uint64_t(w) << 16 | uint64_t(h) << 32;
+    const uint64_t key = uint64_t(color_base) | uint64_t(w) << 16 | uint64_t(h) << 32 | uint64_t(samples) << 48;
     auto it = offscreen_.find(key);
     if (it == offscreen_.end()) {
       if (offscreen_.size() >= kMaxOffscreen) {
@@ -1173,11 +1215,18 @@ class Renderer {
       RenderTarget rt;
       rt.width = w;
       rt.height = h;
-      rt.gpu = gpu_->CreateRenderTarget(w, h);
+      rt.samples = samples;
+      std::tie(rt.host_width, rt.host_height) = HostSize(w, h);
+      rt.gpu = gpu_->CreateRenderTarget(rt.host_width, rt.host_height, samples);
+      if (!rt.gpu && rt.host_width != w) {
+        REXLOG_WARN("[native] no memory for a {}x{} target drawn at {}x{}", w, h, rt.host_width, rt.host_height);
+        rt.host_width = w, rt.host_height = h;
+        rt.gpu = gpu_->CreateRenderTarget(w, h, samples);
+      }
       if (!rt.gpu) {
         return nullptr;
       }
-      REXLOG_INFO("[native] offscreen target {}x{} at EDRAM base {}", w, h, color_base);
+      REXLOG_INFO("[native] offscreen target {}x{} at EDRAM base {}, {} samples, drawn at {}x{}", w, h, color_base, samples, rt.host_width, rt.host_height);
       it = offscreen_.emplace(key, std::move(rt)).first;
     }
     offscreen_by_base_[color_base] = key;
@@ -1192,7 +1241,7 @@ class Renderer {
     }
     gpu::ClearCall clear;
     clear.color = clear.depth = clear.stencil = true;
-    clear.right = int32_t(rt.width), clear.bottom = int32_t(rt.height);
+    clear.right = int32_t(rt.host_width), clear.bottom = int32_t(rt.host_height);
     if (!rt.fresh) {
       const uint32_t v = rt.clear_color;
       const float rgba[4] = {float((v >> 16) & 255) / 255.0f, float((v >> 8) & 255) / 255.0f,
@@ -1202,6 +1251,7 @@ class Renderer {
       clear.stencil_value = uint8_t(rt.clear_depth & 0xFF);
     }
     gpu_->Clear(*rt.gpu, clear);
+    ++rt.changes;
     rt.fresh = rt.pending_clear = false;
   }
 
@@ -1233,13 +1283,14 @@ class Renderer {
       const uint32_t color_base = Be32(d + dev::kColorInfo) & 0xFFF, height = uint32_t(std::fabs(yo) + std::fabs(ys) + 0.5f);
       for (auto& [key, target] : offscreen_) {
         if ((key & 0xFFFF) == color_base && target.width == (call.surface & 0x3FFF) && target.height > height &&
+            target.samples == SamplesOf(call.surface) &&
             (!rt || target.height > rt->height)) {
           rt = &target;
           offscreen_by_base_[color_base] = key;
         }
       }
     }
-    if (!rt) rt = GetOffscreen(d, xs, xo, ys, yo);
+    if (!rt) rt = GetOffscreen(d, xs, xo, ys, yo, call.surface);
     const bool color = call.mode == 4, depth = (call.depth_control & 6) == 6, stencil = call.depth_control & 1;
     if (Tracing()) {
       REXLOG_INFO("[native] trace: CLEAR {}x{} rect {},{} {},{} color {} {} {} {} z {} surface {:08X} color info {:08X} "
@@ -1261,12 +1312,81 @@ class Renderer {
     if (area.left == 0 && area.top == 0 && area.right == int32_t(rt->width)) {
       area.bottom = int32_t(rt->height);
     }
+    const float sx = float(rt->host_width) / float(rt->width), sy = float(rt->host_height) / float(rt->height);
+    area.left = int32_t(std::lround(float(area.left) * sx)), area.right = int32_t(std::lround(float(area.right) * sx));
+    area.top = int32_t(std::lround(float(area.top) * sy)), area.bottom = int32_t(std::lround(float(area.bottom) * sy));
     BindTarget(*rt);
     area.color = color, area.depth = depth, area.stencil = stencil;
     std::copy(call.rgba, call.rgba + 4, area.rgba);
     area.z = std::clamp(call.z, 0.0f, 1.0f);
     area.stencil_value = 0;  // not among the arguments; the game always clears it to 0
     gpu_->Clear(*rt->gpu, area);
+    ++rt->changes;
+  }
+
+  struct CachedTexture {
+    std::shared_ptr<gpu::Texture> resource;
+    gpu::Format format = gpu::Format::kUnknown;
+    uint32_t width = 0, height = 0;
+    uint32_t host_width = 0, host_height = 0;  // resolved targets: the size of `resource`
+    uint64_t hash = 0;
+    uint64_t checked_serial = 0;
+    uint64_t guest_sig = 0;  // resolved targets: signature of the guest memory when the resolve ran
+    const void* copied_from = nullptr;  // and which picture of which target it holds
+    uint64_t copied_changes = 0;
+    uint32_t copied_select = 0;
+    float copied_scale = 1.0f;
+    struct Block {
+      uint32_t out, in;
+    };
+    std::vector<Block> blocks;  // small tiled textures: where each block goes
+    uint64_t sig_serial = 0;  // the frame `sig_matches` was last checked in
+    bool sig_matches = false;
+    bool usable = false;
+    bool sampled = false;  // resolved targets: a draw has used it, so it is not made for the CPU
+    uint64_t written_frame = 0;  // the last frame it went to guest memory, and for how many in a row
+    uint32_t written_in_a_row = 0;
+  };
+
+  // Whether a resolved picture goes to guest memory too. At the start of a match the game paints
+  // helmets, gloves and jerseys in the team's colors, reads the pictures back and compresses them
+  // into the textures it then uses. That makes the CPU wait for the GPU, so not for what every frame
+  // draws again: a picture that draws sample, the full-size ones, small ones (shadows, glow), or one that is made all the time.
+  bool WantedByCpu(CachedTexture& t) {
+    constexpr uint32_t kFrames = 8;
+    if (t.sampled || t.width >= 1200 || t.width < 512 || t.height < 512) return false;
+    if (t.written_frame + 1 < next_frame_) t.written_in_a_row = 0;
+    if (t.written_frame != next_frame_) ++t.written_in_a_row;
+    t.written_frame = next_frame_;
+    return t.written_in_a_row <= kFrames;
+  }
+
+  // Writes a resolved picture to its destination as the console's GPU does: tiled, 8:8:8:8.
+  void WriteToGuest(const uint8_t* base, uint32_t dest, uint32_t pitch_height, uint32_t dest_info, const CachedTexture& from) {
+    const uint32_t format = dest_info >> 7 & 0x3F;
+    if (format != uint32_t(rex::xenos::TextureFormat::k_8_8_8_8)) {
+      if (unsupported_formats_.insert(0x1000 | format).second) REXLOG_WARN("[native] copies to format {} do not reach memory", format);
+      return;
+    }
+    const auto endian = rex::xenos::Endian(dest_info & 3);
+    const bool swap = dest_info >> 24 & 1;  // blue in the low byte
+    const uint32_t pitch = ((pitch_height & 0x3FFF) + 31) & ~31u;
+    const uint32_t wanted_w = pitch_height & 0x3FFF, wanted_h = pitch_height >> 16 & 0x3FFF;
+    uint8_t* const to = const_cast<uint8_t*>(base) + 0x100000000ull + (dest & 0x1FFFFFFF);
+    gpu_->ReadNow(*from.resource, [&](uint32_t width, uint32_t height, std::vector<uint8_t> rgba) {
+      const uint32_t w = std::min(from.width, wanted_w), h = std::min(from.height, wanted_h);
+      HashPool().Run((h + 31) / 32, [&](size_t part) {
+        for (uint32_t y = uint32_t(part) * 32; y < std::min(h, uint32_t(part) * 32 + 32); ++y) {
+          for (uint32_t x = 0; x < w; ++x) {
+            uint8_t* p = &rgba[(size_t(y * height / from.height) * width + x * width / from.width) * 4];
+            if (swap) std::swap(p[0], p[2]);
+            rex::xenos::CopySwapBlock(endian, to + rex::xenos::GetTiledOffset2D(int32_t(x), int32_t(y), pitch, 2), p, 4);
+          }
+        }
+      });
+    });
+    REXLOG_INFO("[native] copy {:08X} ({}x{} of {}x{}, info {:08X}) written to memory in frame {}", dest, wanted_w, wanted_h, from.width,
+                from.height, dest_info, next_frame_);
   }
 
   // After sub_822C6300 (D3DDevice_Resolve): copies the color target to the
@@ -1328,32 +1448,57 @@ class Renderer {
                     Be32(d + dev::kDepthClear));
       }
     }
-    if (command != 3 && dest && source < 4 && rt) {
+    // Source 4 is the depth buffer, for the depth of field effects.
+    if (command != 3 && dest && source <= 4 && rt) {
       CachedTexture& out = resolved_[dest & 0x1FFFFFFF];
       if (rt->fresh) BindTarget(*rt);  // never drawn to: black
-      if (!out.resource || out.width != rt->width || out.height != rt->height) {
-        out.resource = gpu_->CreateTexture({rt->width, rt->height, 1, false, gpu::Format::kRGBA8, gpu::kIdentitySwizzle});
+      const bool depth = source == 4;
+      const gpu::Format format = depth ? gpu::Format::kR32F : gpu::Format::kRGBA8;
+      if (!out.resource || out.width != rt->width || out.height != rt->height || out.host_width != rt->host_width || out.host_height != rt->host_height || out.format != format) {
+        // Depth is in every component: the shaders do not agree on which one they read.
+        out.resource = gpu_->CreateTexture({rt->host_width, rt->host_height, 1, false, format, depth ? 0 : gpu::kIdentitySwizzle, true});
         if (!out.resource) {
           return;
         }
-        out.format = gpu::Format::kRGBA8;
+        out.format = format;
         out.width = rt->width;
         out.height = rt->height;
+        out.host_width = rt->host_width, out.host_height = rt->host_height;
         out.usable = true;
+        out.copied_from = nullptr;
       }
       out.sig_serial = 0;
-      out.guest_sig = GuestSig(base + 0x100000000ull + (dest & 0x1FFFFFFF), size_t(rt->width) * rt->height * 4);
-      gpu_->CopyTarget(*rt->gpu, *out.resource);
-      if (dumps_this_frame_ < 16 && Env("NHL3_TEX_DUMP") && ShouldDumpFrame(next_frame_)) {
-        char name[96];
-        std::snprintf(name, sizeof(name), "rt_%llu_%02d_%08X_%ux%u", (unsigned long long)next_frame_,
-                      dumps_this_frame_, dest, rt->width, rt->height);
-        ++dumps_this_frame_;
-        gpu_->Read(rt->gpu.get(), DumpTo(name));
+      const uint32_t draws = rt->draws;
+      auto sign = [&] { out.guest_sig = GuestSig(base + 0x100000000ull + (dest & 0x1FFFFFFF), size_t(rt->width) * rt->height * 4); };
+      // Which samples: one of them, the first or last two, or all four. A depth is never averaged.
+      const uint32_t select = control >> 4 & 7;
+      gpu::CopyCall call;
+      call.depth = depth;
+      if (select >= 4 && !depth) {
+        call.sample_count = std::min(select == 6 ? 4u : 2u, rt->samples);
+        call.first_sample = select == 5 && rt->samples == 4 ? 2 : 0;
+      } else {
+        call.first_sample = std::min(select & 3, rt->samples - 1);
       }
+      if (exact && !depth) call.scale = std::exp2(float(int32_t(rs_->copy_dest_info << 10) >> 26));  // exponent bias
+      // A scene drawn in EDRAM tiles is copied once for each; here every copy has the whole picture.
+      const bool same = out.copied_from == rt && out.copied_changes == rt->changes && out.copied_select == select && out.copied_scale == call.scale;
+      if (!same) {
+        gpu_->CopyTarget(*rt->gpu, *out.resource, call);
+        out.copied_from = rt, out.copied_changes = rt->changes, out.copied_select = select, out.copied_scale = call.scale;
+        if (!depth && dumps_this_frame_ < 16 && Env("NHL3_TEX_DUMP") && ShouldDumpFrame(next_frame_)) {
+          char name[96];
+          std::snprintf(name, sizeof(name), "rt_%llu_%02d_%08X_%ux%u", (unsigned long long)next_frame_,
+                        dumps_this_frame_, dest, rt->width, rt->height);
+          ++dumps_this_frame_;
+          gpu_->Read(out.resource.get(), DumpTo(name));
+        }
+      }
+      if (!depth && draws && WantedByCpu(out)) WriteToGuest(base, dest, pitch_height, exact ? rs_->copy_dest_info : 0x01000302u, out);
+      sign();
       ++resolves_done_;
       rt->draws = 0;
-      if (rt->width >= 1200) {
+      if (rt->width >= 1200 && !depth) {
         front_ = dest & 0x1FFFFFFF;
       }
     }
@@ -1389,7 +1534,7 @@ class Renderer {
     const bool native = prepared && prepared->use_native;
     perf::Scope scope(perf::kDraw);
     ++perf::draws;
-    ++draws_seen_;
+    if (!draws_seen_++) StartPrecompile(base);
     cur_vs_id_ = Be32(d + dev::kVertexShader);
     cur_ps_id_ = Be32(d + dev::kPixelShader);
     // NHL3_AUTO_FRAME=<n>: trace and dump the frame n frames after the first deferred draw (in a match)
@@ -1429,7 +1574,7 @@ class Renderer {
     // Every guest pass renders to a host target (as on the console, which draws
     // to EDRAM); the back buffer only receives the final frame in Present.
     (void)main_pass;
-    RenderTarget* rt = GetOffscreen(target, xs, xo, ys, yo);
+    RenderTarget* rt = GetOffscreen(target, xs, xo, ys, yo, Be32(target + dev::kSurfaceInfo));
     if (!rt) {
       return Drop(2);
     }
@@ -1516,7 +1661,8 @@ class Renderer {
     const uint32_t depth_control = Be32(d + dev::kDepthControl);
     const uint32_t mode_control = rect ? 0 : Be32(d + dev::kSuModeControl);
     gpu::Pipeline* pipeline = GetPipeline(vs, ps, blend, mask, depth_control, mode_control, Be32(d + dev::kStencilRefMask),
-                                              native && prepared->strip);
+                                              native && prepared->strip, rt->samples,
+                                              rt->samples > 1 && (Be32(d + dev::kColorControl) >> 4 & 1));
     if (!pipeline) {
       return Drop(7);
     }
@@ -1548,6 +1694,19 @@ class Renderer {
     // Textures the shaders fetch, decoded and uploaded (null: white).
     const CachedTexture* bound[kTextureSlots] = {};
     bool cube_slot[kTextureSlots] = {};
+    // Another shape than 16:9: menus, HUD and movies keep theirs, only the 3D view fills the picture.
+    // They are the full-width draws with a few pixel shaders, but the copy of the finished scene, which
+    // uses one of them too, stays full size. (Movies are as large, but come without a scene.)
+    const uint32_t surface = Be32(target + dev::kSurfaceInfo);
+    const bool scene_surface = (surface >> 16 & 3) != 0, frame_wide = (surface & 0x3FFF) == 1280;
+    scene_drawn_ = scene_drawn_ || scene_surface;
+    bool flat = ps->flat && frame_wide && (flat_x_ < 1.0f || flat_y_ < 1.0f);
+    float cut[4] = {};
+    if (roof_cut_ && scene_surface && frame_wide && !ps->flat) std::memcpy(cut, roof_, sizeof(cut));
+    static const bool no_half_pixel = Env("NHL3_NO_HALF_PIXEL") != nullptr;  // to compare
+    const bool half_pixel = !(rs_->reg[0x2302] & 1) && !no_half_pixel;       // PA_SU_VTX_CNTL
+    uint32_t scaled_slots[2] = {};  // the textures that are copies of enlarged targets, and of square ones
+    uint32_t gamma_slots[4] = {};  // for each texture the components of the result stored in gamma
     std::vector<uint32_t> used_slots;
     for (const Program* program : {vs, ps}) {
       for (const auto& t : program->meta.textures) {
@@ -1557,8 +1716,26 @@ class Renderer {
         } else {
           bound[t.slot] = GetTexture(base, d, t.slot);
         }
+        if (t.slot < 32 && bound[t.slot] && bound[t.slot]->host_width > bound[t.slot]->width) {
+          scaled_slots[bound[t.slot]->width == bound[t.slot]->height] |= 1u << t.slot;
+        }
+        if (t.slot < 32) gamma_slots[t.slot / 8] |= GammaComponents(d, t.slot) << (t.slot % 8 * 4);
         if (t.slot < kSamplerSlots) used_slots.push_back(t.slot);
       }
+    }
+    for (const auto& t : ps->meta.textures) {
+      if (flat && scene_drawn_ && bound[t.slot] && bound[t.slot]->width >= 1280 && bound[t.slot]->height >= 720) flat = false;
+    }
+    // Shades and fades over the whole scene cover the whole picture; a detailed one would look stretched.
+    if (flat && scene_drawn_ && user && !user->bytes && user->stride >= 12 && indices.size() == 6 && user->size >= 6 * user->stride) {
+      float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+      for (uint32_t i = 0; i < 6; ++i) {
+        const float x = BeFloat(base + user->data + i * user->stride), y = BeFloat(base + user->data + i * user->stride + 4);
+        x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+      }
+      bool detailed = false;
+      for (const auto& t : ps->meta.textures) detailed = detailed || (bound[t.slot] && bound[t.slot]->width >= 640);
+      if (!detailed && x0 <= 0.5f && y0 <= 0.5f && x1 >= 1279.5f && y1 >= 719.5f) flat = false;
     }
 
     {
@@ -1747,6 +1924,16 @@ if (user) {
       vp[5] = (color_control & 8) ? float(color_control & 7) : 7.0f;
       vp[6] = BeFloat(d + dev::kAlphaRef);
       vp[7] = 0.0f;
+      std::memcpy(vp + 8, gamma_slots, sizeof(gamma_slots));
+      if (gpu_base) {
+        vp[12] = scale_x_, vp[13] = scale_y_;
+        std::memcpy(vp + 14, scaled_slots, 8);
+      } else {
+        vp[12] = half_pixel && xs != 0.0f ? 0.5f / xs : 0.0f;
+        vp[13] = half_pixel && ys != 0.0f ? 0.5f / ys : 0.0f;
+        vp[14] = vp[15] = 0.0f;
+      }
+      std::memcpy(vp + 16, cut, sizeof(cut));
       std::memcpy(up.cpu, out, kConstantsSize);
       return up.offset;
     };
@@ -2073,10 +2260,17 @@ if (user) {
       call.vertices[i].offset = streams[i].offset;
       call.vertices[i].size = streams[i].size;
     }
-    call.x = xo - std::fabs(xs);
-    call.y = yo - std::fabs(ys);
-    call.width = std::fabs(xs) * 2;
-    call.height = std::fabs(ys) * 2;
+    const float sx = float(rt->host_width) / float(rt->width), sy = float(rt->host_height) / float(rt->height);
+    call.x = (xo - std::fabs(xs)) * sx;
+    call.y = (yo - std::fabs(ys)) * sy;
+    call.width = std::fabs(xs) * 2 * sx;
+    call.height = std::fabs(ys) * 2 * sy;
+    if (flat) {
+      call.x = 640.0f * sx + (call.x - 640.0f * sx) * flat_x_;
+      call.y = flat_centre_y_ * sy + (call.y - flat_centre_y_ * sy) * flat_y_;
+      call.width *= flat_x_;
+      call.height *= flat_y_;
+    }
     call.min_depth = std::clamp(std::min(zo, zo + zs), 0.0f, 1.0f);
     call.max_depth = std::clamp(std::max(zo, zo + zs), 0.0f, 1.0f);
     call.stencil_ref = uint8_t(Be32(d + dev::kStencilRefMask) & 0xFF);
@@ -2095,6 +2289,7 @@ if (user) {
       }
     }
     BindTarget(*rt);
+    ++rt->changes;
     if (!rt && main_draws_logged_ < 3000 && Env("NHL3_TEX_DUMP") && ShouldDumpFrame(next_frame_)) {
       ++main_draws_logged_;
       REXLOG_INFO("[native] main draw f{}: {} indices{}, vs {:08X} ps {:08X}, blend {:08X} mask {:X}, "
@@ -2158,14 +2353,18 @@ if (user) {
     const auto [width, height] = WindowSize();
     {
       perf::Scope swap(perf::kSwap);
-      static const bool vsync = !Env("NHL3_NO_VSYNC");  // for measuring
-      if (!gpu_->Present(front != resolved_.end() && front->second.usable ? front->second.resource.get() : nullptr, width, height, vsync)) {
+      static const bool no_vsync = Env("NHL3_NO_VSYNC") != nullptr;  // for measuring
+      const PresentMode mode = no_vsync ? PresentMode::kNoWait : CurrentPresentMode();
+      if (!gpu_->Present(front != resolved_.end() && front->second.usable ? front->second.resource.get() : nullptr, width, height, mode)) {
         REXLOG_ERROR("[native] the graphics device is lost; drawing stops");
         ready_ = false;
       }
     }
     dumps_this_frame_ = 0;
     frame_open_ = false;
+    scene_drawn_ = false;
+    roof_cut_ = RoofClipPlane(roof_);
+    UiSqueeze(flat_x_, flat_y_, flat_centre_y_);
     perf::EndFrame(frame_number);
     if (frame_number % 600 == 0) {
       REXLOG_INFO("[native] frame {}: {} quad draws seen, {} drawn this run, {} programs, {} "
@@ -2202,6 +2401,9 @@ if (user) {
   }
 
   void Shutdown() {
+    precompile_stop_ = true;
+    for (std::thread& worker : precompile_threads_) worker.join();
+    precompile_threads_.clear();
     if (gpu_) gpu_->WaitIdle();
     ready_ = false;
   }
@@ -2218,7 +2420,7 @@ if (user) {
   // has its own ring, so nothing here may be shared between them.
   struct RingState {
     bool copy_seen = false;  // the last resolve packet: RB_COPY_CONTROL and the clear values
-    uint32_t copy_control = 0, copy_depth_clear = 0, copy_color_clear = 0;
+    uint32_t copy_control = 0, copy_dest_info = 0, copy_depth_clear = 0, copy_color_clear = 0;
     uint32_t device = 0;
     uint32_t begin = 0, end = 0;  // the current draw's packets
     std::map<uint32_t, uint32_t> last_end;
@@ -2270,29 +2472,12 @@ if (user) {
 #else
     // The SDK's window is an SDL one, and its SDL library is loaded already.
     static const auto size = [] {
-      void* sdl = dlopen("libSDL3.so.0", RTLD_NOW | RTLD_NOLOAD);
-      return reinterpret_cast<bool (*)(void*, int*, int*)>(sdl ? dlsym(sdl, "SDL_GetWindowSizeInPixels") : nullptr);
+      return reinterpret_cast<bool (*)(void*, int*, int*)>(SdlFunction("SDL_GetWindowSizeInPixels"));
     }();
     if (!size || !window_.sdl || !size(window_.sdl, &width, &height)) width = 1280, height = 720;
 #endif
     return {uint32_t(std::max(width, 1)), uint32_t(std::max(height, 1))};
   }
-
-  struct CachedTexture {
-    std::shared_ptr<gpu::Texture> resource;
-    gpu::Format format = gpu::Format::kUnknown;
-    uint32_t width = 0, height = 0;
-    uint64_t hash = 0;
-    uint64_t checked_serial = 0;
-    uint64_t guest_sig = 0;  // resolved targets: signature of the guest memory when the resolve ran
-    struct Block {
-      uint32_t out, in;
-    };
-    std::vector<Block> blocks;  // small tiled textures: where each block goes
-    uint64_t sig_serial = 0;  // the frame `sig_matches` was last checked in
-    bool sig_matches = false;
-    bool usable = false;
-  };
 
   static gpu::Format HostFormat(rex::xenos::TextureFormat format) {
     using F = rex::xenos::TextureFormat;
@@ -2364,6 +2549,218 @@ if (user) {
 
   std::vector<uint8_t> linear_scratch_;
 
+  // Where a texture's levels are in guest memory, from its fetch constant.
+  struct GuestImage {
+    struct Level {
+      const uint8_t* data;                  // the first face
+      size_t face_size;                     // bytes from one face to the next
+      uint32_t pitch, x, y, width, height;  // blocks: row pitch, position in the memory, size
+    };
+    const rex::xenos::FormatInfo* format = nullptr;
+    uint32_t block_bytes = 0, faces = 1;
+    uint32_t width = 0, height = 0;  // texels of the first level, whole blocks
+    std::vector<Level> levels;
+    const uint8_t* base = nullptr;  // for change detection
+    const uint8_t* mips = nullptr;
+    size_t base_size = 0, mips_size = 0;
+  };
+
+  static GuestImage DescribeTexture(const uint8_t* base, const rex::xenos::TextureFetch& fetch, const rex::xenos::TextureInfo& info) {
+    static const bool no_mips = Env("NHL3_NO_MIPS") != nullptr;  // to compare
+    GuestImage out;
+    const uint8_t* physical = base + 0x100000000ull;
+    const uint32_t w = info.width_minus_1 + 1, h = info.height_minus_1 + 1;
+    const bool cube = info.dimension == rex::xenos::DataDimension::kCube, has_base = info.memory.base_address != 0;
+    const auto layout = rex::xenos::GetGuestTextureLayout(info.dimension, fetch.pitch, w, h, cube ? 6 : 1, info.is_tiled, info.format,
+                                                          info.has_packed_mips, has_base, info.memory.mip_address ? info.mip_max_level : 0);
+    out.format = info.GetFormatInfo();
+    out.block_bytes = out.format->GetBytesPerBlock();
+    out.faces = cube ? 6 : 1;
+    const uint32_t first = has_base ? 0 : info.mip_min_level;
+    auto blocks = [](uint32_t texels, uint32_t block) { return (std::max(texels, 1u) + block - 1) / block; };
+    out.width = blocks(w >> first, out.format->block_width) * out.format->block_width;
+    out.height = blocks(h >> first, out.format->block_height) * out.format->block_height;
+    if (has_base) {
+      out.base = physical + (info.memory.base_address & 0x1FFFFFFF);
+      out.base_size = size_t(layout.base.array_layer_stride_bytes) * out.faces;
+    }
+    if (info.memory.mip_address) {
+      out.mips = physical + (info.memory.mip_address & 0x1FFFFFFF);
+      out.mips_size = layout.mips_total_extent_bytes;
+    }
+    for (uint32_t i = first; i <= layout.max_level && (!no_mips || i == first); ++i) {
+      const uint32_t stored = std::min(i, layout.packed_level);  // the small levels share one tile
+      const auto& memory = i == 0 ? layout.base : layout.mips[stored];
+      GuestImage::Level level{};
+      level.data = i == 0 ? out.base : out.mips + layout.mip_offsets_bytes[stored];
+      level.face_size = memory.array_layer_stride_bytes;
+      level.pitch = i == 0 ? info.extent.block_pitch_h : memory.row_pitch_bytes / out.block_bytes;
+      level.width = blocks(out.width >> (i - first), out.format->block_width);
+      level.height = blocks(out.height >> (i - first), out.format->block_height);
+      if (i >= layout.packed_level) {
+        uint32_t z = 0;
+        rex::xenos::GetPackedMipOffset(w, h, 1, info.format, i, level.x, level.y, z);
+      }
+      out.levels.push_back(level);
+    }
+    return out;
+  }
+
+  // One row of blocks of a level, linear and in host byte order. The tiled layout is the SDK's
+  // (texture_conversion.cpp), without a call per block.
+  __attribute__((target("sse4.1"))) static void DecodeRow(const GuestImage& image, const GuestImage::Level& level, uint32_t face,
+                                                          uint32_t row, bool tiled, rex::xenos::Endian endian, uint8_t* out) {
+    const uint8_t* in = level.data + face * level.face_size;
+    const uint32_t bytes = image.block_bytes, y = level.y + row;
+    if (!tiled) {
+      rex::xenos::CopySwapBlock(endian, out, in + (size_t(y) * level.pitch + level.x) * bytes, size_t(level.width) * bytes);
+      return;
+    }
+    const uint32_t log2 = uint32_t(std::countr_zero(bytes));
+    const uint32_t row_micro = ((y & 6) << 2) << log2;
+    const uint32_t row_offset = (((y / 32) * (level.pitch / 32)) << (log2 + 7)) + ((row_micro & ~0xFu) << 1) + (row_micro & 0xF) +
+                                ((y & 8) << (3 + log2)) + ((y & 1) << 4);
+    auto each = [&](auto copy) __attribute__((target("sse4.1"))) {
+      for (uint32_t i = 0; i < level.width; ++i) {
+        const uint32_t x = level.x + i, micro = (x & 7) << log2;
+        const uint32_t offset = row_offset + ((x / 32) << (log2 + 7)) + ((micro & ~0xFu) << 1) + (micro & 0xF);
+        const uint32_t at = ((offset & ~0x1FFu) << 3) + ((offset & 0x1C0) << 2) + (offset & 0x3F) + ((y & 16) << 7) +
+                            (((((y & 8) >> 2) + (x >> 3)) & 3) << 6);
+        copy(out + size_t(i) * bytes, in + (at & ~(bytes - 1)));
+      }
+    };
+    __m128i order = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    if (endian == rex::xenos::Endian::k8in16) order = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+    if (endian == rex::xenos::Endian::k8in32) order = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    if (endian == rex::xenos::Endian::k16in32) order = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    if (bytes == 16) {
+      each([&](uint8_t* to, const uint8_t* from) __attribute__((target("sse4.1"))) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(to), _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(from)), order));
+      });
+    } else if (bytes == 8) {
+      each([&](uint8_t* to, const uint8_t* from) __attribute__((target("sse4.1"))) {
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(to), _mm_shuffle_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(from)), order));
+      });
+    } else if (bytes == 4) {
+      each([&](uint8_t* to, const uint8_t* from) __attribute__((target("sse4.1"))) {
+        int32_t v;
+        std::memcpy(&v, from, 4);
+        v = _mm_cvtsi128_si32(_mm_shuffle_epi8(_mm_cvtsi32_si128(v), order));
+        std::memcpy(to, &v, 4);
+      });
+    } else {
+      each([&](uint8_t* to, const uint8_t* from) { rex::xenos::CopySwapBlock(endian, to, from, bytes); });
+    }
+  }
+
+  // Copies every level of `image` into `texture` (its first level from `first` when given, already
+  // linear). Large textures are decoded on a few threads.
+  bool UploadLevels(CachedTexture& texture, const GuestImage& image, const rex::xenos::TextureInfo& info, const uint8_t* first) {
+    struct Part {
+      uint32_t copy, begin, end;  // rows
+    };
+    std::vector<gpu::TextureCopy> copies;
+    std::vector<Part> parts;
+    size_t total = 0;
+    for (uint32_t i = 0; i < image.levels.size(); ++i) {
+      const GuestImage::Level& level = image.levels[i];
+      const uint32_t row_pitch = uint32_t((size_t(level.width) * image.block_bytes + 255) & ~size_t(255));
+      const uint32_t rows = std::max(1u, uint32_t((128u << 10) / row_pitch));
+      for (uint32_t face = 0; face < image.faces; ++face) {
+        for (uint32_t y = 0; y < level.height; y += rows) parts.push_back({uint32_t(copies.size()), y, std::min(y + rows, level.height)});
+        copies.push_back({i, face, level.width * image.format->block_width, level.height * image.format->block_height, total, row_pitch});
+        total += (size_t(row_pitch) * level.height + 511) & ~size_t(511);
+      }
+    }
+    perf::Scope copying(perf::kTextureCopy);
+    const Upload staging = gpu_->AllocTexture(total);
+    if (!staging.cpu) return false;
+    copying.Stop();
+    perf::Scope decoding(perf::kDecode);
+    auto decode = [&](size_t i) {
+      // Upload memory is slow to write in pieces, so each row is put together in normal memory.
+      static thread_local std::vector<uint8_t> scratch;
+      const Part& part = parts[i];
+      const gpu::TextureCopy& copy = copies[part.copy];
+      const GuestImage::Level& level = image.levels[copy.level];
+      const size_t row = size_t(level.width) * image.block_bytes;
+      scratch.resize(row);
+      for (uint32_t y = part.begin; y < part.end; ++y) {
+        const uint8_t* from = scratch.data();
+        if (first && copy.level == 0) {
+          from = first + y * row;
+        } else {
+          DecodeRow(image, level, copy.face, y, info.is_tiled, info.endianness, scratch.data());
+        }
+        std::memcpy(staging.cpu + copy.offset + size_t(y) * copy.row_pitch, from, row);
+      }
+    };
+    if (total >= (256u << 10)) {
+      HashPool().Run(parts.size(), decode);
+    } else {
+      for (size_t i = 0; i < parts.size(); ++i) decode(i);
+    }
+    decoding.Stop();
+    perf::Scope recording(perf::kTextureCopy);
+    gpu_->CopyToTexture(*texture.resource, staging, copies.data(), copies.size());
+    recording.Stop();
+    ++textures_uploaded_;
+    if (Env("NHL3_TEX_DUMP")) DumpLevels(image, info, texture.format);
+    return true;
+  }
+
+  // NHL3_TEX_DUMP=<folder>: the first 40 textures, the one at NHL3_TEX_ADDR, or with NHL3_TEX_ALL=1
+  // every one; a picture per level, a cube's faces above each other.
+  void DumpLevels(const GuestImage& image, const rex::xenos::TextureInfo& info, gpu::Format format) {
+    static const uint32_t address = Env("NHL3_TEX_ADDR") ? uint32_t(std::strtoul(Env("NHL3_TEX_ADDR"), nullptr, 16)) : 0;
+    const bool cube = image.faces == 6;
+    if (!cube && textures_uploaded_ > 40 && !Env("NHL3_TEX_ALL") && (!address || (info.memory.base_address & 0x1FFFFFFF) != address)) return;
+    for (uint32_t i = 0; i < image.levels.size(); ++i) {
+      const GuestImage::Level& level = image.levels[i];
+      const uint32_t w = level.width * image.format->block_width, h = level.height * image.format->block_height;
+      const size_t row = size_t(level.width) * image.block_bytes;
+      std::vector<uint8_t> linear(row * level.height), rgba, strip;
+      for (uint32_t face = 0; face < image.faces; ++face) {
+        for (uint32_t y = 0; y < level.height; ++y) DecodeRow(image, level, face, y, info.is_tiled, info.endianness, &linear[y * row]);
+        if (DecodeForDump(format, linear, w, h, rgba)) strip.insert(strip.end(), rgba.begin(), rgba.end());
+      }
+      if (strip.empty()) return;
+      const std::string name = std::format("{}/{}_{:04}_{:08X}_{}", Env("NHL3_TEX_DUMP"), cube ? "cube" : "tex", textures_uploaded_,
+                                           info.memory.base_address, i);
+      WritePng(name + ".png", w, h * image.faces, strip);
+      if (Env("NHL3_TEX_ALPHA")) {
+        for (size_t p = 0; p + 3 < strip.size(); p += 4) strip[p] = strip[p + 1] = strip[p + 2] = strip[p + 3], strip[p + 3] = 255;
+        WritePng(name + ".alpha.png", w, h * image.faces, strip);
+      }
+    }
+  }
+
+  // Which components of a sample are stored in gamma: the sign mode belongs to the stored component,
+  // the swizzle says where it ends up.
+  uint32_t GammaComponents(const uint8_t* d, uint32_t slot) {
+    const uint8_t* f = d + dev::kFetchConstants + slot * 24;
+    const uint32_t signs = Be32(f) >> 2 & 0xFF, word3 = Be32(f + 12);
+    const bool raw = (word3 & 1) != 0;  // integers: bone matrices
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < 4 && signs && !raw; ++i) {
+      const uint32_t from = word3 >> (1 + i * 3) & 7, sign = from < 4 ? signs >> (from * 2) & 3 : 0;
+      if (sign == 3) mask |= 1u << i;
+      if ((sign == 1 || sign == 2) && unsupported_formats_.insert(0x2000 | sign).second) {
+        REXLOG_WARN("[native] texture sign mode {} is not supported yet (slot {}, {:08X})", sign, slot, Be32(f + 4));
+      }
+    }
+    if (word3 >> 13 & 0x3F && unsupported_formats_.insert(0x3000).second) {
+      REXLOG_WARN("[native] texture exponent adjustment is not supported yet (slot {}, {:08X})", slot, Be32(f + 4));
+    }
+    return mask;
+  }
+
+  // The parts of a fetch constant that say what the texture is; the rest is about sampling it.
+  static std::array<uint32_t, 6> TextureKey(const rex::xenos::TextureFetch& fetch, bool cube) {
+    return {uint32_t(cube), fetch.dword_0 & ~(0x1FFu << 10), fetch.dword_1, fetch.dword_2, fetch.dword_3 & 0x1FFF,
+            (fetch.dword_5 & 0xFFFFF800) | (fetch.dword_4 >> 2 & 0xFF)};
+  }
+
   // The 2D texture in fetch constant `slot` of the device, uploaded and cached.
   // Null when unsupported (the caller binds the white placeholder).
   const CachedTexture* GetTexture(const uint8_t* base, const uint8_t* d, uint32_t slot) {
@@ -2377,7 +2774,7 @@ if (user) {
       return nullptr;  // not a texture fetch constant
     }
     rex::xenos::TextureInfo info;
-    if (!rex::xenos::TextureInfo::FromFetchConstant(fetch, &info) || !info.memory.base_address ||
+    if (!rex::xenos::TextureInfo::FromFetchConstant(fetch, &info) || (!info.memory.base_address && !info.memory.mip_address) ||
         info.dimension != rex::xenos::DataDimension::k2DOrStacked || info.is_stacked) {
       return nullptr;
     }
@@ -2399,6 +2796,7 @@ if (user) {
           }
           return t.sig_matches;
         }(resolved->second)) {
+      resolved->second.sampled = true;
       if (LateChecks() && tex_seen_.insert(uint64_t(info.memory.base_address) << 8 | slot).second) {
         REXLOG_INFO("[native] texture slot {} at {:08X} is a resolved target ({}x{})", slot,
                     info.memory.base_address, resolved->second.width, resolved->second.height);
@@ -2423,25 +2821,25 @@ if (user) {
       }
       return nullptr;
     }
-    CachedTexture& texture = textures_[{0, fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, 0}];
+    CachedTexture& texture = textures_[TextureKey(fetch, false)];
     // Small textures (bone matrices) are rewritten by the game between draws, so re-check them each time.
     const bool small_texture = (info.width_minus_1 + 1) * (info.height_minus_1 + 1) <= 4096;
     if (texture.checked_serial == frame_serial_ && !small_texture) {
       return texture.usable ? &texture : nullptr;
     }
     texture.checked_serial = frame_serial_;
+    const GuestImage image = DescribeTexture(base, fetch, info);
     const rex::xenos::FormatInfo* fi = info.GetFormatInfo();
     const uint32_t bytes_per_block = fi->GetBytesPerBlock();
     const uint32_t width = info.width_minus_1 + 1, height = info.height_minus_1 + 1;
-    const uint32_t blocks_w = (width + fi->block_width - 1) / fi->block_width;
-    const uint32_t blocks_h = (height + fi->block_height - 1) / fi->block_height;
-    const size_t guest_size = size_t(info.extent.GetAllBlocks()) * bytes_per_block;
-    const uint8_t* source = base + 0x100000000ull + (info.memory.base_address & 0x1FFFFFFF);
+    const uint32_t blocks_w = image.levels[0].width, blocks_h = image.levels[0].height;
+    const uint8_t* source = image.levels[0].data;
     // Untile or copy rows, byte-swapping per the texture's endianness.
     std::vector<uint8_t>& linear = linear_scratch_;  // kept between calls, so it allocates nothing
     linear.clear();
     const rex::xenos::Endian endian = info.endianness;
     auto decode = [&]() {
+      perf::Scope decode_scope(perf::kDecode);
       linear.assign(size_t(blocks_w) * blocks_h * bytes_per_block, 0);
       if (info.is_tiled && !texture.blocks.empty()) {
         if (endian == rex::xenos::Endian::k8in32 && bytes_per_block == 16) {  // bone matrices
@@ -2453,7 +2851,9 @@ if (user) {
         rex::xenos::UntileRegion region{};
         region.width = blocks_w;
         region.height = blocks_h;
-        region.input_pitch = info.extent.block_pitch_h;
+        region.offset_x = image.levels[0].x;
+        region.offset_y = image.levels[0].y;
+        region.input_pitch = image.levels[0].pitch;
         region.output_pitch = blocks_w;
         region.input_format_info = fi;
         region.output_format_info = fi;
@@ -2470,7 +2870,7 @@ if (user) {
         if (!whole_blocks) texture.blocks.clear();
       } else {
         const size_t row = size_t(blocks_w) * bytes_per_block;
-        const size_t source_row = size_t(info.extent.block_pitch_h) * bytes_per_block;
+        const size_t source_row = size_t(image.levels[0].pitch) * bytes_per_block;
         for (uint32_t y = 0; y < blocks_h; ++y) {
           rex::xenos::CopySwapBlock(endian, linear.data() + y * row, source + y * source_row, row);
         }
@@ -2482,20 +2882,20 @@ if (user) {
       decode();
       hash = FastHash(linear.data(), linear.size());
     } else {
-      hash = SampleHash(source, guest_size);
+      hash = image.base ? SampleHash(image.base, image.base_size) : 0;
     }
+    // The small levels are written along with the first, so a coarse check is enough for them.
+    if (image.mips_size && image.levels.size() > 1 || !image.base) hash = hash * 31 + GuestSig(image.mips, image.mips_size);
     if (texture.resource && texture.hash == hash) {
       return texture.usable ? &texture : nullptr;
     }
-    if (linear.empty()) {
-      decode();
-    }
 
     // Create on first use, then copy through the frame's upload memory.
-    const uint32_t padded_w = blocks_w * fi->block_width, padded_h = blocks_h * fi->block_height;
+    const uint32_t padded_w = image.width, padded_h = image.height;
     if (!texture.resource || texture.width != padded_w || texture.height != padded_h ||
         texture.format != format) {
-      texture.resource = gpu_->CreateTexture({padded_w, padded_h, 1, false, format, fetch.swizzle});
+      perf::Scope create(perf::kTextureCreate);
+      texture.resource = gpu_->CreateTexture({padded_w, padded_h, uint32_t(image.levels.size()), false, format, fetch.swizzle});
       if (!texture.resource) {
         texture.usable = false;
         return nullptr;
@@ -2504,45 +2904,16 @@ if (user) {
       texture.height = padded_h;
       texture.format = format;
     }
-    const uint32_t row_pitch = uint32_t((size_t(blocks_w) * bytes_per_block + 255) & ~size_t(255));
-    const Upload staging = gpu_->AllocTexture(size_t(row_pitch) * blocks_h);
-    if (!staging.cpu) {
+    if (!UploadLevels(texture, image, info, linear.empty() ? nullptr : linear.data())) {
       texture.usable = false;
       return nullptr;
     }
-    for (uint32_t y = 0; y < blocks_h; ++y) {
-      std::memcpy(staging.cpu + size_t(y) * row_pitch,
-                  linear.data() + size_t(y) * blocks_w * bytes_per_block,
-                  size_t(blocks_w) * bytes_per_block);
-    }
-    const gpu::TextureCopy copy{0, 0, padded_w, padded_h, 0, row_pitch};
-    gpu_->CopyToTexture(*texture.resource, staging, &copy, 1);
     texture.hash = hash;
     texture.usable = true;
-    ++textures_uploaded_;
-    static const uint32_t dump_addr = Env("NHL3_TEX_ADDR") ? uint32_t(std::strtoul(Env("NHL3_TEX_ADDR"), nullptr, 16)) : 0;
-    if (const char* dump = Env("NHL3_TEX_DUMP");
-        dump && (textures_uploaded_ <= 40 || (dump_addr && (info.memory.base_address & 0x1FFFFFFF) == dump_addr))) {
-      std::vector<uint8_t> rgba;
-      if (DecodeForDump(format, linear, padded_w, padded_h, rgba)) {
-        char name[64];
-        std::snprintf(name, sizeof(name), "/tex_%02u_%08X.png", unsigned(textures_uploaded_),
-                      info.memory.base_address);
-        WritePng(std::string(dump) + name, padded_w, padded_h, rgba);
-        if (Env("NHL3_TEX_ALPHA")) {
-          std::vector<uint8_t> gray(rgba.size());
-          for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
-            gray[i] = gray[i + 1] = gray[i + 2] = rgba[i + 3];
-            gray[i + 3] = 255;
-          }
-          WritePng(std::string(dump) + name + ".alpha.png", padded_w, padded_h, gray);
-        }
-      }
-    }
     if (textures_uploaded_ <= 12) {
-      REXLOG_INFO("[native] texture {}x{} format {} ({}) {} at {:08X}", width, height,
+      REXLOG_INFO("[native] texture {}x{} format {} ({}) {} at {:08X}, {} levels", width, height,
                   uint32_t(info.format), uint32_t(format), info.is_tiled ? "tiled" : "linear",
-                  info.memory.base_address);
+                  info.memory.base_address, image.levels.size());
     }
     return &texture;
   }
@@ -2569,63 +2940,22 @@ if (user) {
       }
       return nullptr;
     }
-    CachedTexture& texture = textures_[{1, fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, 0}];
+    CachedTexture& texture = textures_[TextureKey(fetch, true)];
     if (texture.checked_serial == frame_serial_) {
       return texture.usable ? &texture : nullptr;
     }
     texture.checked_serial = frame_serial_;
-    const rex::xenos::FormatInfo* fi = info.GetFormatInfo();
-    const uint32_t bytes_per_block = fi->GetBytesPerBlock();
-    struct Level {
-      const uint8_t* data;                 // the first face
-      size_t face_size;                    // bytes from one face to the next
-      uint32_t pitch, x, y, width, height;  // blocks: row pitch, position in the face, size
-    };
-    std::vector<Level> levels;
-    const uint8_t* physical = base + 0x100000000ull;
-    auto face_bytes = [&](const rex::xenos::TextureExtent& e) {
-      return (size_t(e.block_pitch_h) * e.block_pitch_v * bytes_per_block + 4095) & ~size_t(4095);
-    };
-    const uint32_t size_w = info.width_minus_1 + 1, size_h = info.height_minus_1 + 1;
-    const uint32_t level_count = info.memory.mip_address && info.is_tiled ? info.mip_max_level + 1 : 1;
-    size_t mip_offset = 0;
-    uint32_t packed_base = 0;  // the first of the small levels that share one 32x32 tile
-    for (uint32_t i = 0; i < level_count && ((size_w | size_h) >> i); ++i) {
-      const uint32_t w = std::max(size_w >> i, 1u), h = std::max(size_h >> i, 1u);
-      Level level{};
-      level.width = (w + fi->block_width - 1) / fi->block_width;
-      level.height = (h + fi->block_height - 1) / fi->block_height;
-      if (i == 0) {
-        level.data = physical + (info.memory.base_address & 0x1FFFFFFF);
-        level.pitch = info.extent.block_pitch_h;
-        level.face_size = face_bytes(info.extent);
-      } else {
-        const bool packed = info.has_packed_mips && std::min(w, h) <= 16;
-        if (packed && !packed_base) packed_base = i;
-        const auto extent = info.GetMipExtent(packed ? packed_base : i, true);
-        level.data = physical + (info.memory.mip_address & 0x1FFFFFFF) + mip_offset;
-        level.pitch = extent.block_pitch_h;
-        level.face_size = face_bytes(extent);
-        if (packed) {
-          rex::xenos::TextureInfo::GetPackedMipOffset(w, h, fi, i - packed_base, &level.x, &level.y);
-        } else {
-          mip_offset += level.face_size * 6;
-        }
-      }
-      levels.push_back(level);
-    }
-    uint64_t hash = 0;
-    for (const Level& level : levels) {
-      hash = hash * 31 + SampleHash(level.data, level.face_size * 6);
-    }
+    const GuestImage image = DescribeTexture(base, fetch, info);
+    uint64_t hash = SampleHash(image.base, image.base_size);
+    if (image.mips_size) hash = hash * 31 + SampleHash(image.mips, image.mips_size);
     if (texture.resource && texture.hash == hash) {
       return texture.usable ? &texture : nullptr;
     }
     texture.usable = false;
     if (!texture.resource) {
-      texture.width = levels[0].width * fi->block_width;
-      texture.height = levels[0].height * fi->block_height;
-      texture.resource = gpu_->CreateTexture({texture.width, texture.height, uint32_t(levels.size()), true, format, fetch.swizzle});
+      texture.width = image.width;
+      texture.height = image.height;
+      texture.resource = gpu_->CreateTexture({image.width, image.height, uint32_t(image.levels.size()), true, format, fetch.swizzle});
       if (!texture.resource) {
         return nullptr;
       }
@@ -2634,61 +2964,8 @@ if (user) {
                   texture.height, uint32_t(info.format), info.is_tiled ? "tiled" : "linear",
                   info.memory.base_address, info.mip_min_level, info.mip_max_level, info.memory.mip_address);
     }
-    const rex::xenos::Endian endian = info.endianness;
-    std::vector<uint8_t> area, linear;
-    for (uint32_t i = 0; i < levels.size(); ++i) {
-      const Level& level = levels[i];
-      const size_t row = size_t(level.width) * bytes_per_block;
-      const uint32_t row_pitch = uint32_t((row + 255) & ~size_t(255));
-      const size_t staging_face = (size_t(row_pitch) * level.height + 511) & ~size_t(511);
-      const Upload staging = gpu_->AllocTexture(staging_face * 6);
-      if (!staging.cpu) {
-        return nullptr;
-      }
-      // Decode from the face's corner up to the level's far corner, then take the level out of it.
-      const uint32_t area_w = level.x + level.width, area_h = level.y + level.height;
-      const size_t area_row = size_t(area_w) * bytes_per_block;
-      area.resize(area_row * area_h);
-      linear.resize(row * level.height);
-      gpu::TextureCopy copies[6];
-      std::vector<uint8_t> strip;  // the six faces above each other, for NHL3_TEX_DUMP
-      for (uint32_t face = 0; face < 6; ++face) {
-        const uint8_t* in_face = level.data + face * level.face_size;
-        if (info.is_tiled) {
-          rex::xenos::UntileRegion region{};
-          region.width = area_w;
-          region.height = area_h;
-          region.input_pitch = level.pitch;
-          region.output_pitch = area_w;
-          region.input_format_info = fi;
-          region.output_format_info = fi;
-          region.copy_callback = [endian](void* out, const void* in, size_t length) {
-            rex::xenos::CopySwapBlock(endian, out, in, length);
-          };
-          rex::xenos::Untile(area.data(), in_face, &region);
-        } else {
-          for (uint32_t y = 0; y < area_h; ++y) {
-            rex::xenos::CopySwapBlock(endian, area.data() + y * area_row,
-                                      in_face + size_t(y) * level.pitch * bytes_per_block, area_row);
-          }
-        }
-        for (uint32_t y = 0; y < level.height; ++y) {
-          const uint8_t* in_row = area.data() + (level.y + y) * area_row + size_t(level.x) * bytes_per_block;
-          std::memcpy(linear.data() + y * row, in_row, row);
-          std::memcpy(staging.cpu + face * staging_face + size_t(y) * row_pitch, in_row, row);
-        }
-        copies[face] = {i, face, level.width * fi->block_width, level.height * fi->block_height, face * staging_face, row_pitch};
-        std::vector<uint8_t> rgba;
-        if (Env("NHL3_TEX_DUMP") && DecodeForDump(format, linear, level.width * fi->block_width,
-                                                          level.height * fi->block_height, rgba)) {
-          strip.insert(strip.end(), rgba.begin(), rgba.end());
-        }
-      }
-      gpu_->CopyToTexture(*texture.resource, staging, copies, 6);
-      if (!strip.empty()) {
-        WritePng(std::format("{}/cube_{:08X}_{}.png", Env("NHL3_TEX_DUMP"), info.memory.base_address, i),
-                 level.width * fi->block_width, level.height * fi->block_height * 6, strip);
-      }
+    if (!UploadLevels(texture, image, info, nullptr)) {
+      return nullptr;
     }
     texture.hash = hash;
     texture.usable = true;
@@ -2701,7 +2978,11 @@ if (user) {
     std::array<uint32_t, kSamplerSlots> key{};
     for (uint32_t slot : slots) {
       const uint8_t* fetch = d + dev::kFetchConstants + slot * 24;
-      key[slot] = gpu::kSamplerUsed | (Be32(fetch) >> 10 & 0x1FF) | (Be32(fetch + 12) >> 19 & 15) << 9 | uint32_t((Be32(fetch + 20) & 3) == 1) << 13;
+      // Clamp modes; then the magnify, minify and mip filters and anisotropy, which are next to each
+      // other in the fetch constant too, around the border bit; the level bias.
+      const uint32_t filters = Be32(fetch + 12) >> 19;
+      key[slot] = gpu::kSamplerUsed | (Be32(fetch) >> 10 & 0x1FF) | (filters & 15) << 9 | uint32_t((Be32(fetch + 20) & 3) == 1) << 13 |
+                  (filters >> 4 & 0x1F) << 14 | (Be32(fetch + 16) >> 12 & 0x3FF) << 19;
     }
     return key;
   }
@@ -2716,7 +2997,7 @@ if (user) {
   // an old one). Under RecompLauncher they go in {data}/cache; otherwise next to the executable.
   // Compiling a match's shaders takes ten seconds. Each file is a checksum followed by the
   // bytecode; a damaged file is compiled again.
-  std::filesystem::path ShaderCachePath(const std::string& hlsl, bool vertex) const {
+  static const std::filesystem::path& CacheFolder() {
     static const std::filesystem::path folder = [] {
       std::filesystem::path path;
       if (const char* data = std::getenv("RECOMPLAUNCHER_DATA"); data && *data) {
@@ -2728,7 +3009,10 @@ if (user) {
       std::filesystem::create_directories(path, ignored);
       return path;
     }();
-    return folder / std::format("{}_{:016x}_{}.{}", vertex ? "vs" : "ps", FastHash(hlsl.data(), hlsl.size()), hlsl.size(), gpu_->shader_extension());
+    return folder;
+  }
+  std::filesystem::path ShaderCachePath(const std::string& hlsl, bool vertex) const {
+    return CacheFolder() / std::format("{}_{:016x}_{}.{}", vertex ? "vs" : "ps", FastHash(hlsl.data(), hlsl.size()), hlsl.size(), gpu_->shader_extension());
   }
 
   static std::vector<uint8_t> ReadShader(const std::filesystem::path& path) {
@@ -2745,15 +3029,228 @@ if (user) {
   }
 
   static void WriteShader(const std::filesystem::path& path, const std::vector<uint8_t>& code) {
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    const uint64_t checksum = FastHash(code.data(), code.size());
-    file.write(reinterpret_cast<const char*>(&checksum), 8);
-    file.write(reinterpret_cast<const char*>(code.data()), std::streamsize(code.size()));
+    // Written beside it and renamed: another thread may be reading or writing the same shader.
+    static std::atomic<uint32_t> number{0};
+    std::filesystem::path part = path;
+    part += std::format(".{}.part", number.fetch_add(1));
+    {
+      std::ofstream file(part, std::ios::binary | std::ios::trunc);
+      const uint64_t checksum = FastHash(code.data(), code.size());
+      file.write(reinterpret_cast<const char*>(&checksum), 8);
+      file.write(reinterpret_cast<const char*>(code.data()), std::streamsize(code.size()));
+    }
+    std::error_code error;
+    std::filesystem::rename(part, path, error);
+    if (error) std::filesystem::remove(part, error);
+  }
+
+  // Compiles every shader of the game that the disk cache lacks, on background threads, so that
+  // none has to be compiled when it is first drawn. A pixel shader's code depends on the
+  // interpolators its vertex shader writes, so it is built for each vertex shader of its effect
+  // file that writes what it reads; a vertex shader's depends on the vertex layout.
+  // Everything made is kept, so a first draw neither translates nor reads files. Then come the
+  // pipelines (shaders plus blend, depth, ... state) of nhl3on3_pipelines.inc and of earlier runs.
+  void StartPrecompile(const uint8_t* base) {
+    if (Env("NHL3_NO_PRECOMPILE") || !precompile_threads_.empty()) return;
+    // The executable's own shaders (menus, movies) are in its data, which is loaded by now.
+    auto image = std::make_shared<std::vector<uint8_t>>();
+    for (const auto& [begin, end] : {std::pair{0x820F0000u, 0x82100000u}, {0x82150000u, 0x82260000u}, {0x83010000u, 0x83020000u}}) {
+      image->insert(image->end(), base + begin, base + end);
+    }
+    precompile_threads_.emplace_back([this, image] { Precompile(*image); });
+  }
+
+  void Precompile(const std::vector<uint8_t>& image) {
+    const auto start = std::chrono::steady_clock::now();
+    LowerThreadPriority();
+    struct Job {
+      bool vertex;
+      uint32_t interpolators;
+      std::vector<uint32_t> words;
+    };
+    std::vector<GameShader> shaders;
+    FindShaders(image.data(), image.size(), "default.xex", shaders);  // first: the game starts with these
+    std::vector<GameShader> effects = ReadEffectShaders(g_game_folder);
+    if (effects.empty()) REXLOG_WARN("[native] no shaders found in {}", (g_game_folder / "boot.big").string());
+    const size_t own = shaders.size();
+    const std::vector<uint32_t> layouts = ReadNumbers(CacheFolder() / "vertex_layouts.txt");
+    std::move(effects.begin(), effects.end(), std::back_inserter(shaders));
+    std::vector<Job> jobs;
+    std::set<std::vector<uint32_t>> known;  // the same shader is in several files
+    std::map<std::string, std::set<uint32_t>> written;  // interpolators, by file
+    auto add = [&](bool vertex, uint32_t interpolators, const std::vector<uint32_t>& words) {
+      std::vector<uint32_t> key = words;
+      key.push_back(interpolators << 1 | uint32_t(vertex));
+      if (known.insert(std::move(key)).second) jobs.push_back({vertex, interpolators, words});
+    };
+    for (GameShader& shader : shaders) {
+      if (precompile_stop_) return;
+      const size_t words = shader.words.size();
+      shader.words.resize(std::max<size_t>(words, kShaderWords));  // the translator may look past the end
+      if (!shader.vertex) continue;
+      const TranslatedShader translated = TranslateShader(true, shader.words.data(), shader.words.size(), true, 0);
+      if (translated.ok) written[shader.file].insert(translated.interpolators);
+      GameShader exact = shader;
+      exact.words.resize(words);
+      for (std::vector<uint32_t>& bound : WithVertexLayouts(exact, layouts)) {
+        bound.resize(shader.words.size());
+        add(true, 0, bound);
+      }
+    }
+    const size_t vertex_jobs = jobs.size();
+    for (const GameShader& shader : shaders) {
+      if (shader.vertex) continue;
+      for (const uint32_t interpolators : written[shader.file]) add(false, interpolators, shader.words);
+    }
+    std::atomic<size_t> next{0};
+    std::atomic<uint32_t> compiled{0}, failed{0};
+    auto work = [&] {
+      for (size_t i; !precompile_stop_ && (i = next.fetch_add(1)) < jobs.size();) {
+        const Job& job = jobs[i];
+        ReadyShader made;
+        made.meta = TranslateShader(job.vertex, job.words.data(), job.words.size(), true, job.interpolators);
+        if (!made.meta.ok) {
+          ++failed;
+          continue;
+        }
+        const std::filesystem::path path = ShaderCachePath(made.meta.hlsl, job.vertex);
+        std::vector<uint8_t> code = ReadShader(path);
+        if (code.empty()) {
+          std::string error;
+          code = gpu_->CompileShader(made.meta.hlsl, job.vertex, error);
+          code.empty() ? ++failed : ++compiled;
+          if (code.empty()) continue;
+          WriteShader(path, code);
+        }
+        made.shader = gpu_->CreateShader(code, job.vertex);
+        if (!made.shader) continue;
+        const uint64_t id = ShaderId(job.vertex, job.interpolators, job.words.data(), job.words.size());
+        std::lock_guard lock(ready_mutex_);
+        ready_shaders_.emplace(id, std::make_shared<const ReadyShader>(std::move(made)));
+      }
+    };
+    auto in_parallel = [](const auto& body) {  // leaves most of the processor to the game, which is starting up
+      std::vector<std::thread> helpers;
+      for (uint32_t i = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u); i > 1; --i) {
+        helpers.emplace_back([&body] { LowerThreadPriority(); body(); });
+      }
+      body();
+      for (std::thread& helper : helpers) helper.join();
+    };
+    in_parallel(work);
+    REXLOG_INFO("[native] game shaders: {} in effect files, {} in the executable; {} vertex and {} pixel programs, "
+                "{} compiled, {} failed, {:.1f} s{}", shaders.size() - own, own, vertex_jobs,
+                jobs.size() - vertex_jobs, compiled.load(), failed.load(),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+                precompile_stop_ ? " (stopped)" : "");
+
+    const std::vector<PipelineRecord> records = KnownPipelines(ReadNumbers(CacheFolder() / "pipelines.txt"));
+    std::atomic<uint32_t> made{0};
+    next = 0;
+    const auto pipelines_start = std::chrono::steady_clock::now();
+    in_parallel([&] {
+      for (size_t i; !precompile_stop_ && (i = next.fetch_add(1)) < records.size();) {
+        const std::shared_ptr<const ReadyShader> vs = FindReady(records[i].vs), ps = FindReady(records[i].ps);
+        if (!vs || !ps) continue;
+        std::unique_ptr<gpu::Pipeline> pipeline = MakePipeline(records[i], *vs->shader, *ps->shader);
+        if (!pipeline) continue;
+        ++made;
+        std::lock_guard lock(ready_mutex_);
+        ready_pipelines_.emplace(records[i], std::move(pipeline));
+      }
+    });
+    REXLOG_INFO("[native] pipelines made ahead of time: {} of {}, {:.1f} s", made.load(), records.size(),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - pipelines_start).count());
+  }
+
+  struct ReadyShader {
+    TranslatedShader meta;
+    std::shared_ptr<gpu::Shader> shader;
+  };
+
+  static uint64_t ShaderId(bool vertex, uint32_t interpolators, const uint32_t* words, size_t count) {
+    const size_t length = ShaderLength(words, count);
+    const uint64_t key[2] = {FastHash(words, length * 4), uint64_t(length) << 33 | uint64_t(interpolators) << 1 | uint64_t(vertex)};
+    return FastHash(key, sizeof(key));
+  }
+
+  std::shared_ptr<const ReadyShader> FindReady(uint64_t id) {
+    std::lock_guard lock(ready_mutex_);
+    const auto found = ready_shaders_.find(id);
+    return found == ready_shaders_.end() ? nullptr : found->second;
+  }
+
+  std::unique_ptr<gpu::Pipeline> MakePipeline(const PipelineRecord& record, const gpu::Shader& vs, const gpu::Shader& ps) {
+    gpu::PipelineDesc desc;
+    desc.vs = &vs;
+    desc.ps = &ps;
+    desc.blend = record.blend;
+    desc.color_mask = record.color_mask;
+    desc.depth_control = record.depth_control;
+    desc.mode_control = record.mode & 7;
+    desc.stencil_masks = record.stencil_masks;
+    desc.strip = record.mode >> 3 & 1;
+    desc.samples = gpu_->SupportedSamples(1u << (record.mode >> 4 & 3));
+    desc.alpha_to_coverage = record.mode >> 6 & 1;
+    return gpu_->CreatePipeline(desc);
+  }
+
+  // Remembers something met while drawing for the next launch.
+  static void AppendLine(const char* file, const std::string& line) {
+    std::ifstream known(CacheFolder() / file);  // each line once, however often the game starts
+    for (std::string old; std::getline(known, old);) {
+      if (old == line) return;
+    }
+    known.close();
+    std::ofstream(CacheFolder() / file, std::ios::app) << line << "\n";
+  }
+
+  static void LowerThreadPriority() {
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#else
+    setpriority(PRIO_PROCESS, 0, 10);  // on Linux: this thread
+#endif
   }
 
   // Translates and compiles `words` into `program`.
+  // Whether a pixel shader is in ultrawide_ui_shaders, which has the SDK's hashes of the exact code.
+  static bool IsFlatShader(const uint32_t* words, size_t count) {
+    static const std::set<uint64_t> hashes = [] {
+      std::set<uint64_t> out;
+      const std::string list = NHL3_CFG(ultrawide_ui_shaders);
+      for (size_t at = 0; at < list.size(); at = std::min(list.find(',', at), list.size() - 1) + 1) {
+        if (const uint64_t hash = std::strtoull(list.c_str() + at, nullptr, 16)) out.insert(hash);
+      }
+      return out;
+    }();
+    // The length the game loads it with is not known here; these shaders are short.
+    for (size_t n = 3; n <= std::min<size_t>(count, 256) && !hashes.empty(); ++n) {
+      if (const uint64_t hash = XXH3_64bits(words, n * 4); hashes.count(hash)) {
+        REXLOG_INFO("[native] 2D pixel shader {:016X}, {} words", hash, n);
+        return true;
+      }
+    }
+    return false;
+  }
+
   void Build(Program& program, const uint8_t* base, const uint32_t* words, size_t kWords, bool vertex,
              uint32_t interpolators, uint32_t object, uint32_t ucode) {
+    program.id = ShaderId(vertex, vertex ? 0 : interpolators, words, kWords);
+    program.flat = !vertex && IsFlatShader(words, kWords);
+    if (!Env("NHL3_LM_SWAP") && !Env("NHL3_PS_SCALE") && !Env("NHL3_TEX_DUMP")) {
+      if (const std::shared_ptr<const ReadyShader> ready = FindReady(program.id)) {
+        program.meta = ready->meta;
+        program.shader = ready->shader;
+        program.ok = program.from_library = true;
+        // NHL3_CHECK_READY=1: is it what would be made now?
+        if (Env("NHL3_CHECK_READY")) {
+          const TranslatedShader now = TranslateShader(vertex, words, kWords, true, vertex ? 0 : interpolators);
+          REXLOG_INFO("[native] ready shader {:016X}: {}", program.id, now.hlsl == program.meta.hlsl ? "same" : "DIFFERENT");
+        }
+        return;
+      }
+    }
     program.meta = TranslateShader(vertex, words, kWords, true, vertex ? 0 : interpolators);
     if (!vertex && Env("NHL3_LM_SWAP")) {  // experiment: swap lightmap UV components
       const std::string from = "t2.SampleBias(s2, (r[1]).xyyy.xy";
@@ -2800,7 +3297,12 @@ if (user) {
       const std::filesystem::path cached = ShaderCachePath(program.meta.hlsl, vertex);
       std::vector<uint8_t> code = ReadShader(cached);
       const bool from_disk = !code.empty();
-      if (!from_disk) code = gpu_->CompileShader(program.meta.hlsl, vertex, error);
+      if (!from_disk) {
+        const auto start = std::chrono::steady_clock::now();
+        code = gpu_->CompileShader(program.meta.hlsl, vertex, error);
+        REXLOG_INFO("[native] compiled while drawing: {} {:08X} interpolators {:X}, {:.0f} ms", vertex ? "vs" : "ps", object,
+                    interpolators, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+      }
       if (!code.empty()) program.shader = gpu_->CreateShader(code, vertex);
       program.ok = program.shader != nullptr;
       if (program.ok && !from_disk) WriteShader(cached, code);
@@ -2925,7 +3427,7 @@ if (user) {
         ucode += 0x40;
       }
     }
-    constexpr size_t kWords = 1024;
+    constexpr size_t kWords = kShaderWords;
     // Covers both places the code may start (see below).
     const uint64_t quick_key[3] = {FastHash(base + ucode, (kWords + 16) * 4), uint64_t(ucode) << 1 | vertex, interpolators};
     const uint64_t quick = FastHash(quick_key, sizeof(quick_key));
@@ -2948,8 +3450,10 @@ if (user) {
                                        s.hlsl.find("o_pos.w = ") != std::string::npos
                                  : s.color_targets != 0);
         };
-        const bool later = !useful(raw) && useful(raw + 16);
-        if (later || vertex) {
+        const uint32_t read = vertex ? 0 : interpolators;
+        const bool known_here = FindReady(ShaderId(vertex, read, raw, kWords)) != nullptr;
+        const bool later = !known_here && (FindReady(ShaderId(vertex, read, raw + 16, kWords)) || (!useful(raw) && useful(raw + 16)));
+        if (later) {
           const TranslatedShader dbg = TranslateShader(vertex, raw + 16, kWords, true, 0);
           REXLOG_INFO("[native] code offset for {} {:08X}: {} (later translation ok {}, {} bytes hlsl)",
                       vertex ? "vs" : "ps", object, later ? "0x40" : "0", dbg.ok, dbg.hlsl.size());
@@ -3012,7 +3516,7 @@ if (user) {
 
   gpu::Pipeline* GetPipeline(const Program* vs, const Program* ps, uint32_t blend,
                                    uint32_t color_mask, uint32_t depth_control,
-                                   uint32_t mode_control, uint32_t stencil_ref_mask, bool strip = false) {
+                                   uint32_t mode_control, uint32_t stencil_ref_mask, bool strip, uint32_t samples, bool alpha_to_coverage) {
     perf::Scope scope(perf::kPipeline);
     const bool stencil = depth_control & 1;
     const bool z_enable = (depth_control & 2) != 0, z_write = (depth_control & 4) != 0;
@@ -3020,22 +3524,24 @@ if (user) {
     const uint32_t cull = mode_control & 3, face = (mode_control >> 2) & 1;
     const std::array<uint64_t, 4> key = {
         reinterpret_cast<uintptr_t>(vs), reinterpret_cast<uintptr_t>(ps), uint64_t(blend) << 32 | color_mask,
-        uint64_t(strip) << 60 | uint64_t(z_enable) | uint64_t(z_write) << 1 | uint64_t(z_func) << 2 | uint64_t(cull) << 5 | uint64_t(face) << 7 |
+        uint64_t(alpha_to_coverage) << 63 | uint64_t(samples / 2) << 61 | uint64_t(strip) << 60 | uint64_t(z_enable) | uint64_t(z_write) << 1 | uint64_t(z_func) << 2 | uint64_t(cull) << 5 | uint64_t(face) << 7 |
             (stencil ? 1ull << 8 | uint64_t(stencil_ref_mask >> 8 & 0xFFFF) << 9 | uint64_t(depth_control >> 7) << 32 : 0)};
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) {
       return it->second.get();
     }
-    gpu::PipelineDesc desc;
-    desc.vs = vs->shader.get();
-    desc.ps = ps->shader.get();
-    desc.blend = blend;
-    desc.color_mask = color_mask;
-    desc.depth_control = depth_control;
-    desc.mode_control = mode_control;
-    desc.stencil_masks = stencil_ref_mask;
-    desc.strip = strip;
-    return pipelines_.emplace(key, gpu_->CreatePipeline(desc)).first->second.get();
+    PipelineRecord record{vs->id, ps->id, blend, color_mask, depth_control & 0x76, 0, (mode_control & 7) | uint32_t(strip) << 3 | (samples / 2) << 4 | uint32_t(alpha_to_coverage) << 6};
+    if (stencil) record.depth_control = depth_control, record.stencil_masks = stencil_ref_mask & 0x00FFFF00;
+    std::unique_ptr<gpu::Pipeline> pipeline;
+    {
+      std::lock_guard lock(ready_mutex_);
+      if (auto ready = ready_pipelines_.extract(record)) pipeline = std::move(ready.mapped());
+    }
+    if (!pipeline) {
+      pipeline = MakePipeline(record, *vs->shader, *ps->shader);
+      if (pipeline && new_pipelines_.insert(record).second) AppendLine("pipelines.txt", PipelineLine(record));
+    }
+    return pipelines_.emplace(key, std::move(pipeline)).first->second.get();
   }
 
   rex::NativeWindow window_;
@@ -3043,6 +3549,10 @@ if (user) {
   bool ready_ = false;
   bool frame_open_ = false;
   std::map<uint64_t, size_t> vertex_copies_;  // guest vertex data already uploaded this frame
+  std::mutex ready_mutex_;  // for the two maps the background threads fill
+  std::unordered_map<uint64_t, std::shared_ptr<const ReadyShader>> ready_shaders_;  // by ShaderId
+  std::map<PipelineRecord, std::unique_ptr<gpu::Pipeline>> ready_pipelines_;
+  std::set<PipelineRecord> new_pipelines_;
   std::map<std::string, Program> programs_;
   std::unordered_map<uint64_t, const Program*> quick_programs_, quick_bound_;  // into programs_
   std::map<std::array<uint64_t, 4>, std::unique_ptr<gpu::Pipeline>> pipelines_;
@@ -3051,6 +3561,7 @@ if (user) {
   std::set<uint32_t> unsupported_primitives_;
   std::map<int, uint64_t> drop_counts_;
   std::map<uint64_t, RenderTarget> offscreen_;
+  uint32_t samples_[3] = {};  // what the game's 1, 2 and 4 samples become
   std::map<uint32_t, uint64_t> offscreen_by_base_;  // EDRAM base -> offscreen_ key
   std::map<uint32_t, CachedTexture> resolved_;      // guest address -> resolved target
   int dumps_this_frame_ = 0;
@@ -3076,6 +3587,17 @@ if (user) {
   std::map<std::string, std::vector<const Program*>> family_programs_;  // unpatched shader + its variants
 
   int fetch_logged_ = 0;
+  // render_quality: "1x", "2x", "3x"; read once, the setting needs a restart.
+  const uint32_t scale_ = [] {
+    const std::string quality = NHL3_CFG(render_quality);
+    return quality.empty() ? 1u : uint32_t(std::clamp(quality[0] - '0', 1, 3));
+  }();
+  // aspect_ratio: the longer side of the picture grows, 16:9 stays inside.
+  const float aspect_ = UltrawideAspect() > 0.0f ? UltrawideAspect() * 9.0f / 16.0f : 1.0f;
+  const float scale_x_ = float(scale_) * std::max(aspect_, 1.0f), scale_y_ = float(scale_) * std::max(1.0f / aspect_, 1.0f);
+  float flat_x_ = 1.0f, flat_y_ = 1.0f, flat_centre_y_ = 360.0f;  // what 2D draws are scaled by
+  bool scene_drawn_ = false, roof_cut_ = false;                    // in this frame
+  float roof_[4] = {};
   uint32_t front_ = 0;  // last full-size resolve destination: the finished frame
   int main_draws_logged_ = 0;
   int index_logged_ = 0;
@@ -3132,6 +3654,8 @@ Renderer* EnsureRenderer() {
 #endif  // NHL3ON3_HAS_SDK_INTERNALS
 
 }  // namespace
+
+void SetGameFolder(const std::filesystem::path& folder) { g_game_folder = folder; }
 
 rex::ScopeGuard ConfigureNativeRenderer() {
   auto& config = GetConfig();

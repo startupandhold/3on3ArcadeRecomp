@@ -5,10 +5,12 @@
 // omitted from the file. Keep the settings in step with the PowerShell one.
 
 #include <SDL3/SDL.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cfloat>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -51,7 +53,7 @@ const std::vector<Setting> kSettings = {
     {"Display", "monitor", "Monitor", Kind::Choice, Toml::Int, "0",
      {{"0", "Default"}, {"1", "1 (primary)"}, {"2", "2"}, {"3", "3"}, {"4", "4"}}},
     {"Display", "aspect_ratio", "Aspect ratio", Kind::Edit, Toml::String, "16:9",
-     {{"16:9", "16:9"}, {"21:9", "21:9"}, {"32:9", "32:9"}, {"auto", "auto"}},
+     {{"16:9", "16:9"}, {"16:10", "16:10"}, {"21:9", "21:9"}, {"32:9", "32:9"}, {"auto", "auto"}},
      "Wider than 16:9 widens the in-game camera (ultrawide).\n'auto' matches the desktop; you "
      "can also type W:H or a resolution such as 3440x1440."},
     {"Display", "portrait_camera", "Portrait: match camera", Kind::Choice, Toml::String,
@@ -84,6 +86,10 @@ const std::vector<Setting> kSettings = {
     {"Graphics", "native_2x_msaa", "Native 2x MSAA", Kind::Bool, Toml::Bool, "true", {}},
     {"Graphics", "native_renderer", "Direct renderer (experimental)", Kind::Bool, Toml::Bool, "false",
      {}, "Draw with the native renderer instead of the SDK's Xenos emulation. Restart after changing."},
+    {"Graphics", "native_renderer_api", "Direct renderer API", Kind::Choice, Toml::String, "auto",
+     {{"auto", "Auto"}, {"d3d12", "Direct3D 12"}, {"vulkan", "Vulkan"}},
+     "Used when Direct renderer is on. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. "
+     "Restart after changing."},
 
     {"Game", "skip_intro", "Skip intro movie", Kind::Bool, Toml::Bool, "true", {}},
     {"Game", "audio_mute", "Mute audio", Kind::Bool, Toml::Bool, "false", {}},
@@ -108,9 +114,10 @@ const std::vector<Setting> kSettings = {
 
 constexpr const char* kMarkerLine = "# Set by the NHL3on3 launcher";
 
-fs::path g_dir, g_exe, g_config, g_args_path;
+fs::path g_dir, g_exe, g_config, g_args_path, g_roster_root;
 std::map<std::string, std::string> g_values;  // setting key -> value
 std::string g_args;
+std::string g_roster_status;
 
 std::string Trim(const std::string& s) {
   const size_t a = s.find_first_not_of(" \t\r\n");
@@ -255,6 +262,105 @@ std::vector<std::string> SplitArgs(const std::string& text) {
   return out;
 }
 
+int Run(const std::vector<std::string>& args) {
+  const pid_t pid = fork();
+  if (pid < 0) return 1;
+  if (pid == 0) {
+    std::vector<char*> argv;
+    for (const std::string& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.push_back(nullptr);
+    execvp(argv[0], argv.data());
+    _exit(127);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) < 0) return 1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+bool HttpUrl(const std::string& url) {
+  return url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0;
+}
+
+// Pulls NHL3on3-roster.zip from NHL3ON3_ROSTER_URL and installs roster/ next
+// to the game, or in RecompLauncher's data folder. Only the pack files the
+// game reads are kept: roster.json, version.txt, README.txt, headshots/*.png.
+bool DownloadRoster(std::string& error) {
+  const char* raw = std::getenv("NHL3ON3_ROSTER_URL");
+  const std::string url = raw ? Trim(raw) : "";
+  if (url.empty()) {
+    error = "Set NHL3ON3_ROSTER_URL to the hosted roster zip, then try again.";
+    return false;
+  }
+  if (!HttpUrl(url)) {
+    error = "NHL3ON3_ROSTER_URL must be an http or https URL.";
+    return false;
+  }
+
+  std::error_code ec;
+  const fs::path tmp = fs::temp_directory_path(ec) / "nhl3on3-roster-download";
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+  const fs::path zip = tmp / "roster.zip";
+  const fs::path incoming = tmp / "incoming";
+  fs::create_directories(incoming / "headshots", ec);
+
+  if (Run({"curl", "-fsSL", "--max-time", "180", "-o", zip.string(), url}) != 0) {
+    error = "Couldn't download the roster from NHL3ON3_ROSTER_URL.";
+    fs::remove_all(tmp, ec);
+    return false;
+  }
+
+  const char* extract =
+      "import pathlib, sys, zipfile\n"
+      "zip_path, dest = sys.argv[1], pathlib.Path(sys.argv[2])\n"
+      "allowed = {'roster.json', 'version.txt', 'README.txt'}\n"
+      "with zipfile.ZipFile(zip_path) as z:\n"
+      "    for info in z.infolist():\n"
+      "        name = info.filename.replace('\\\\', '/')\n"
+      "        if name.endswith('/'):\n"
+      "            continue\n"
+      "        parts = pathlib.PurePosixPath(name).parts\n"
+      "        if '..' in parts or name.startswith('/'):\n"
+      "            raise SystemExit('bad path in roster zip')\n"
+      "        if parts and parts[0] == 'roster':\n"
+      "            parts = parts[1:]\n"
+      "        if len(parts) == 1 and parts[0] in allowed:\n"
+      "            out = dest / parts[0]\n"
+      "        elif len(parts) == 2 and parts[0] == 'headshots' and parts[1].lower().endswith('.png'):\n"
+      "            out = dest / 'headshots' / parts[1]\n"
+      "        else:\n"
+      "            continue\n"
+      "        out.parent.mkdir(parents=True, exist_ok=True)\n"
+      "        out.write_bytes(z.read(info))\n";
+  if (Run({"python3", "-c", extract, zip.string(), incoming.string()}) != 0) {
+    error = "The downloaded file isn't a roster zip with roster.json.";
+    fs::remove_all(tmp, ec);
+    return false;
+  }
+  if (!fs::is_regular_file(incoming / "roster.json", ec)) {
+    error = "The downloaded zip has no roster.json.";
+    fs::remove_all(tmp, ec);
+    return false;
+  }
+
+  const fs::path dest = g_roster_root / "roster";
+  const fs::path backup = g_roster_root / "roster.old";
+  fs::remove_all(backup, ec);
+  if (fs::exists(dest, ec)) fs::rename(dest, backup, ec);
+  fs::create_directories(g_roster_root, ec);
+  fs::rename(incoming, dest, ec);
+  if (ec || !fs::is_regular_file(dest / "roster.json")) {
+    if (fs::exists(backup)) fs::rename(backup, dest, ec);
+    error = "Couldn't install the roster into " + dest.string();
+    fs::remove_all(tmp, ec);
+    return false;
+  }
+  fs::remove_all(backup, ec);
+  fs::remove_all(tmp, ec);
+  g_roster_status = "Roster installed in " + dest.string();
+  return true;
+}
+
 bool Play(std::string& error) {
   if (access(g_exe.c_str(), X_OK) != 0) {
     error = "nhl3on3 not found (or not executable) in " + g_dir.string();
@@ -379,6 +485,28 @@ bool Frame(SDL_Window* window) {
         for (const Setting& s : kSettings) {
           if (tab == s.tab) SettingRow(s, column, width);
         }
+        if (tab == "Game") {
+          ImGui::Spacing();
+          ImGui::Separator();
+          ImGui::Spacing();
+          if (ImGui::Button("Download roster")) {
+            std::string roster_error;
+            if (!DownloadRoster(roster_error)) {
+              g_roster_status = roster_error;
+              SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NHL 3 on 3 Arcade",
+                                       roster_error.c_str(), window);
+            }
+          }
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("Downloads the custom roster zip from NHL3ON3_ROSTER_URL.\n"
+                              "The pack is not stored in the game download.");
+          }
+          if (!g_roster_status.empty()) {
+            ImGui::TextWrapped("%s", g_roster_status.c_str());
+          } else {
+            ImGui::TextWrapped("Optional custom roster. Set NHL3ON3_ROSTER_URL, then download.");
+          }
+        }
         ImGui::EndTabItem();
       }
     }
@@ -450,7 +578,11 @@ int main(int, char**) {
   fs::create_directories(data_dir, data_ec);
   g_config = data_dir / "nhl3on3.toml";
   g_args_path = data_dir / "nhl3on3_launcher_args.txt";
+  g_roster_root = data_dir;
   Load();
+  if (fs::is_regular_file(g_roster_root / "roster" / "roster.json")) {
+    g_roster_status = "Custom roster is installed.";
+  }
 
   float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
   if (scale <= 0) scale = 1;
@@ -468,7 +600,7 @@ int main(int, char**) {
   LoadFont(16);
 
   std::string error;
-  if (!launcher_window::Open("NHL 3 on 3 Arcade", int(490 * scale), int(400 * scale), error)) {
+  if (!launcher_window::Open("NHL 3 on 3 Arcade", int(490 * scale), int(440 * scale), error)) {
     std::fprintf(stderr, "%s\n", error.c_str());
     error = "The launcher couldn't start: " + error +
             "\n\nYou can still edit nhl3on3.toml by hand and run nhl3on3 directly.";

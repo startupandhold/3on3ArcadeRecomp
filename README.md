@@ -113,10 +113,15 @@ that differ from the defaults and keeps any other lines you add by hand.
 
 | Tab | Settings |
 | --- | --- |
-| Display | Fullscreen, window size, monitor, aspect ratio (16:9, 21:9, 32:9, auto or custom), frame rate cap (60 to 240 or unlocked), VSync |
-| Graphics | Internal resolution (720p, 1440p, 2160p), anisotropic filtering, native 2x MSAA, direct renderer (experimental) |
-| Game | Skip intro movie, mute audio, controller backend (Windows), keyboard as controller |
+| Display | Fullscreen, window size, monitor, aspect ratio (16:9, 16:10, 21:9, 32:9, auto or custom), frame rate cap (60 to 240 or unlocked), VSync |
+| Graphics | Internal resolution (720p, 1440p, 2160p), anisotropic filtering, native 2x MSAA, direct renderer (experimental), direct renderer API (Auto, Direct3D 12, Vulkan) |
+| Game | Skip intro movie, mute audio, controller backend (Windows), keyboard as controller, download custom roster |
 | Online | Online play, gamertag, server, connect through server, advertised IP |
+
+The optional custom roster is not in git or in the game archives. Set
+`NHL3ON3_ROSTER_URL` to the hosted roster zip, then use **Download roster**
+on the launcher's Game tab. The pack is installed as `roster/` beside the
+game.
 
 Anything else can go in **Extra arguments** (for example `--log_fps=true`),
 which is passed to the game as-is.
@@ -224,7 +229,7 @@ play.
 
 The project builds against ReXGlue SDK 0.14.0-dev (nightly `1067d550`). It starts and reaches the title screen on Windows. The SDK moved to modular DLLs and a settings registry, so some features are not ported yet:
 
-- **Ultrawide / portrait output and the Top-down camera**: the SDK no longer exposes the GPU command processor, so output stays 16:9 and a warning is logged.
+- **Ultrawide / portrait output and the Top-down camera**: these need the direct renderer (`native_renderer = true`). With the SDK's own renderer the output stays 16:9 and a warning is logged.
 - **VR (OpenXR)**: stubbed off for the same reason.
 - **Online play**: the SDK no longer exposes the native socket behind a guest socket handle. The datagram relay, lockstep tunnel and stale-error repair are inactive, and the gamertag falls back to `User` unless `online_gamertag` is set. Online play is untested.
 - **Linux build and launcher**: rebuilt against 0.14 for desktop Linux and

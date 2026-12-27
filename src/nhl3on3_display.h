@@ -15,6 +15,19 @@ rex::ScopeGuard ConfigureDisplay();
 // Output aspect when it isn't 16:9 (ultrawide or portrait), else 0.
 float UltrawideAspect();
 
+// How the direct renderer shows frames, from VSync, fps_cap and the display's refresh rate.
+enum class PresentMode {
+  kVsync,    // waits for the display
+  kNoWait,   // shows the newest whole frame: the frame rate is above the refresh rate
+  kTearing,  // VSync is off
+};
+PresentMode CurrentPresentMode();
+
+#if !defined(_WIN32)
+// A function of the SDL library the SDK's windows use, or null.
+void* SdlFunction(const char* name);
+#endif
+
 // latency_probe: a controller state read just happened.
 void NotePadRead();
 

@@ -75,6 +75,18 @@
       "defaults": { "native_renderer": "false" }
     },
     {
+      "id": "native_renderer_api",
+      "label": "Direct renderer API",
+      "group": "Graphics",
+      "help": "Used when Direct renderer is on. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. Needs a restart.",
+      "choices": [
+        { "label": "Auto", "set": { "native_renderer_api": "\"auto\"" } },
+        { "label": "Direct3D 12", "set": { "native_renderer_api": "\"d3d12\"" } },
+        { "label": "Vulkan", "set": { "native_renderer_api": "\"vulkan\"" } }
+      ],
+      "defaults": { "native_renderer_api": "\"auto\"" }
+    },
+    {
       "id": "filtering",
       "label": "Anisotropic filtering",
       "group": "Graphics",

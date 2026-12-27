@@ -19,6 +19,8 @@
 
 #include <rex/platform/native_window.h>
 
+#include "nhl3on3_display.h"
+
 namespace nhl3on3::gpu {
 
 constexpr uint32_t kFramesInFlight = 3;
@@ -45,7 +47,7 @@ struct Texture {
 
 struct RenderTarget {  // RGBA8 color with a 32-bit float depth and 8-bit stencil buffer
   virtual ~RenderTarget() = default;
-  uint32_t width = 0, height = 0;
+  uint32_t width = 0, height = 0, samples = 1;
 };
 
 struct Shader {
@@ -68,6 +70,7 @@ struct TextureDesc {
   bool cube = false;
   Format format = Format::kUnknown;
   uint32_t swizzle = kIdentitySwizzle;
+  bool target = false;  // CopyTarget may write it
 };
 
 struct TextureCopy {
@@ -95,11 +98,20 @@ struct PipelineDesc {
   uint32_t mode_control = 0;   // PA_SU_SC_MODE_CNTL
   uint32_t stencil_masks = 0;  // RB_STENCILREFMASK
   bool strip = false;          // 16-bit triangle strip, 0xFFFF restarts
+  uint32_t samples = 1;        // of the target it draws into
+  bool alpha_to_coverage = false;
 };
 
 // A sampler from a fetch constant: clamp x, y, z in bits 0-8, mag and min filter in bits 9-10 and
-// 11-12 (0 is point), white border in bit 13. 0 for a slot nobody uses.
+// 11-12 (0 is point), white border in bit 13, mip filter in bits 14-15 (2: the base level only),
+// anisotropy in bits 16-18 (2 is 2:1, 5 is 16:1), level bias in 1/32 in bits 19-28 (signed). 0 for a
+// slot nobody uses.
 constexpr uint32_t kSamplerUsed = 1u << 31;
+inline uint32_t SamplerAnisotropy(uint32_t key) {
+  const uint32_t ratio = key >> 16 & 7;
+  return ratio >= 2 && ratio <= 5 && (key >> 11 & 3) ? 1u << (ratio - 1) : 1;
+}
+inline float SamplerLevelBias(uint32_t key) { return float(int32_t(key << 3) >> 22) / 32.0f; }
 
 struct DrawCall {
   Pipeline* pipeline = nullptr;
@@ -121,6 +133,14 @@ struct DrawCall {
   bool wide_indices = false;
 };
 
+// How a target is copied to a texture: its color (to RGBA8) or its depth (to R32F), one sample of
+// each pixel or the average of several, multiplied by `scale`.
+struct CopyCall {
+  bool depth = false;
+  uint32_t first_sample = 0, sample_count = 1;
+  float scale = 1.0f;
+};
+
 using Pixels = std::function<void(uint32_t width, uint32_t height, std::vector<uint8_t> rgba)>;
 
 class Device {
@@ -133,27 +153,32 @@ class Device {
   virtual bool BeginFrame() = 0;
   // Memory in this frame's upload buffer, at least 16-byte aligned.
   virtual Upload Alloc(size_t size, size_t align) = 0;
-  // Memory for texture data; large blocks get a buffer of their own.
+  // Memory for texture data: at most half of the upload buffer, then more buffers.
   virtual Upload AllocTexture(size_t size) = 0;
 
   virtual std::shared_ptr<Texture> CreateTexture(const TextureDesc& desc) = 0;
   virtual void CopyToTexture(Texture& texture, const Upload& from, const TextureCopy* copies, size_t count) = 0;
-  virtual std::unique_ptr<RenderTarget> CreateRenderTarget(uint32_t width, uint32_t height) = 0;
+  virtual std::unique_ptr<RenderTarget> CreateRenderTarget(uint32_t width, uint32_t height, uint32_t samples) = 0;
+  virtual uint32_t SupportedSamples(uint32_t wanted) const = 0;  // the nearest number of 1, 2 and 4
 
   virtual void SetTarget(RenderTarget& target) = 0;
   virtual void Clear(RenderTarget& target, const ClearCall& call) = 0;  // the target that is set
   virtual void Draw(const DrawCall& call) = 0;
-  virtual void CopyTarget(RenderTarget& from, Texture& to) = 0;  // same size, RGBA8
+  virtual void CopyTarget(RenderTarget& from, Texture& to, const CopyCall& call) = 0;  // same size
 
+  // These three may be called from any thread.
   // HLSL to the API's bytecode, empty with `error` set on failure; and a shader from bytecode.
   virtual std::vector<uint8_t> CompileShader(const std::string& hlsl, bool vertex, std::string& error) = 0;
   virtual std::unique_ptr<Shader> CreateShader(const std::vector<uint8_t>& code, bool vertex) = 0;
   virtual std::unique_ptr<Pipeline> CreatePipeline(const PipelineDesc& desc) = 0;
 
-  // Reads back a target, or the window's picture (null), as of now; `done` runs in Present.
-  virtual void Read(RenderTarget* target, Pixels done) = 0;
+  // Reads back an RGBA8 texture, or the window's picture (null), as of now; `done` runs in Present.
+  virtual void Read(const Texture* texture, Pixels done) = 0;
+  // The same, but runs what was recorded so far and waits for it: `done` has run on return. The
+  // target must be set again afterwards.
+  virtual bool ReadNow(const Texture& texture, Pixels done) = 0;
   // Shows `front` letterboxed in the window (null: black) and ends the frame. False: device lost.
-  virtual bool Present(const Texture* front, uint32_t window_width, uint32_t window_height, bool vsync) = 0;
+  virtual bool Present(const Texture* front, uint32_t window_width, uint32_t window_height, PresentMode mode) = 0;
   virtual void WaitIdle() = 0;
 };
 
@@ -191,5 +216,28 @@ V main(uint id : SV_VertexID) {
 float4 main(V i) : SV_Target { return float4(t0.Sample(s0, i.uv).rgb, 1); }
 #endif
 )";
+
+// The pixel shader of CopyTarget, drawn with the vertex shader above. SAMPLES is 1, 2 or 4.
+inline constexpr char kCopyHlsl[] = R"(
+cbuffer C : register(b0) { int first; int count; float scale; float unused; };
+#if SAMPLES > 1
+Texture2DMS<float4> t0 : register(t0);
+#define LOAD(p, i) t0.Load(p, i)
+#else
+Texture2D<float4> t0 : register(t0);
+#define LOAD(p, i) t0.Load(int3(p, 0))
+#endif
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+float4 main(V i) : SV_Target {
+  int2 p = int2(i.p.xy);
+  float4 sum = float4(0, 0, 0, 0);
+  for (int s = 0; s < count; ++s) sum += LOAD(p, first + s);
+  return sum * (scale / float(count));
+}
+)";
+struct CopyConstants {
+  int32_t first, count;
+  float scale, unused;
+};
 
 }  // namespace nhl3on3::gpu

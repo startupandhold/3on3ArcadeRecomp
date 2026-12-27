@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -996,6 +997,12 @@ std::string TemplateFor(const Player& player, char group) {
 
 fs::path FindRosterJson() {
   std::error_code ec;
+  // RecompLauncher keeps downloaded packs in its data folder so an update
+  // does not wipe them with the install directory.
+  if (const char* data = std::getenv("RECOMPLAUNCHER_DATA"); data && *data) {
+    const auto candidate = fs::path(data) / "roster" / "roster.json";
+    if (fs::is_regular_file(candidate, ec)) return candidate;
+  }
   for (auto dir = rex::platform::GetExecutableFolder(); !dir.empty(); dir = dir.parent_path()) {
     const auto candidate = dir / "roster" / "roster.json";
     if (fs::is_regular_file(candidate, ec)) return candidate;

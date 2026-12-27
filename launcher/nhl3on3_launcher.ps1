@@ -37,7 +37,7 @@ $Settings = @(
   @{ Tab = 'Display'; Key = 'monitor'; Label = 'Monitor'; Kind = 'choice'; Toml = 'int'; Default = '0'
      Choices = [ordered]@{ '0' = 'Default'; '1' = '1 (primary)'; '2' = '2'; '3' = '3'; '4' = '4' } }
   @{ Tab = 'Display'; Key = 'aspect_ratio'; Label = 'Aspect ratio'; Kind = 'edit'; Toml = 'string'; Default = '16:9'
-     Choices = [ordered]@{ '16:9' = '16:9'; '21:9' = '21:9'; '32:9' = '32:9'; 'auto' = 'auto' }
+     Choices = [ordered]@{ '16:9' = '16:9'; '16:10' = '16:10'; '21:9' = '21:9'; '32:9' = '32:9'; 'auto' = 'auto' }
      Tip = "Wider than 16:9 widens the in-game camera (ultrawide).`n'auto' matches the desktop; you can also type W:H or a resolution such as 3440x1440." }
   @{ Tab = 'Display'; Key = 'portrait_camera'; Label = 'Portrait: match camera'; Kind = 'choice'; Toml = 'string'; Default = 'topdown'
      Choices = [ordered]@{ 'topdown' = 'Top-down (whole rink)'; 'classic' = 'Classic (tilted, follows play)'; 'game' = 'Game camera' }
@@ -55,6 +55,9 @@ $Settings = @(
   @{ Tab = 'Graphics'; Key = 'native_2x_msaa'; Label = 'Native 2x MSAA'; Kind = 'bool'; Toml = 'bool'; Default = 'true' }
   @{ Tab = 'Graphics'; Key = 'native_renderer'; Label = 'Direct renderer (experimental)'; Kind = 'bool'; Toml = 'bool'; Default = 'false'
      Tip = 'Draw with the native renderer instead of the SDK''s Xenos emulation. Restart after changing.' }
+  @{ Tab = 'Graphics'; Key = 'native_renderer_api'; Label = 'Direct renderer API'; Kind = 'choice'; Toml = 'string'; Default = 'auto'
+     Choices = [ordered]@{ 'auto' = 'Auto'; 'd3d12' = 'Direct3D 12'; 'vulkan' = 'Vulkan' }
+     Tip = 'Used when Direct renderer is on. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. Restart after changing.' }
 
   @{ Tab = 'Game'; Key = 'skip_intro'; Label = 'Skip intro movie'; Kind = 'bool'; Toml = 'bool'; Default = 'true' }
   @{ Tab = 'Game'; Key = 'audio_mute'; Label = 'Mute audio'; Kind = 'bool'; Toml = 'bool'; Default = 'false' }
@@ -505,6 +508,104 @@ foreach ($s in $Settings) {
   $grid.Controls.Add($c, 1, $row)
   $Controls[$s.Key] = $c
 }
+function Get-RosterRoot {
+  if ($env:RECOMPLAUNCHER_DATA) { return $DataDir }
+  return $Dir
+}
+
+function Download-Roster {
+  $url = if ($env:NHL3ON3_ROSTER_URL) { $env:NHL3ON3_ROSTER_URL.Trim() } else { '' }
+  if (-not $url) {
+    throw 'Set NHL3ON3_ROSTER_URL to the hosted roster zip, then try again.'
+  }
+  if ($url -notmatch '^https?://') {
+    throw 'NHL3ON3_ROSTER_URL must be an http or https URL.'
+  }
+
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) ('nhl3on3-roster-' + [guid]::NewGuid())
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  $zipPath = Join-Path $tmp 'roster.zip'
+  $incoming = Join-Path $tmp 'incoming'
+  New-Item -ItemType Directory -Force -Path (Join-Path $incoming 'headshots') | Out-Null
+  try {
+    Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+    $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+      $allowed = @('roster.json', 'version.txt', 'README.txt')
+      foreach ($entry in $zip.Entries) {
+        $name = $entry.FullName -replace '\\', '/'
+        if (-not $name -or $name.EndsWith('/')) { continue }
+        if ($name.StartsWith('/') -or $name.Contains('..')) {
+          throw 'The roster zip has an unsafe path.'
+        }
+        $parts = $name.Split('/')
+        if ($parts[0] -eq 'roster') { $parts = $parts[1..($parts.Length - 1)] }
+        $destFile = $null
+        if ($parts.Length -eq 1 -and $allowed -contains $parts[0]) {
+          $destFile = Join-Path $incoming $parts[0]
+        } elseif ($parts.Length -eq 2 -and $parts[0] -eq 'headshots' -and $parts[1] -like '*.png') {
+          $destFile = Join-Path (Join-Path $incoming 'headshots') $parts[1]
+        }
+        if (-not $destFile) { continue }
+        $parent = Split-Path -Parent $destFile
+        if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destFile, $true)
+      }
+    } finally {
+      $zip.Dispose()
+    }
+    if (-not (Test-Path (Join-Path $incoming 'roster.json'))) {
+      throw 'The downloaded zip has no roster.json.'
+    }
+
+    $root = Get-RosterRoot
+    $dest = Join-Path $root 'roster'
+    $backup = Join-Path $root 'roster.old'
+    if (Test-Path $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+    if (Test-Path $dest) { Rename-Item -LiteralPath $dest -NewName 'roster.old' }
+    Move-Item -LiteralPath $incoming -Destination $dest
+    if (Test-Path $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+    return $dest
+  } finally {
+    if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+if ($Grids.Contains('Game')) {
+  $grid = $Grids['Game']
+  $rosterButton = New-Object System.Windows.Forms.Button
+  $rosterButton.Text = 'DOWNLOAD ROSTER'
+  $rosterButton.Size = New-Object System.Drawing.Size(160, 28)
+  $rosterButton.Anchor = 'Left'
+  Set-ButtonStyle $rosterButton $Theme.Button $Theme.ButtonHover $Theme.Text
+  $tip.SetToolTip($rosterButton, 'Downloads the custom roster zip from NHL3ON3_ROSTER_URL. The pack is not stored in the game download.')
+  $rosterStatus = New-Object System.Windows.Forms.Label
+  $rosterStatus.AutoSize = $true
+  $rosterStatus.ForeColor = $Theme.Muted
+  $rosterStatus.Margin = New-Object System.Windows.Forms.Padding(0, 7, 0, 7)
+  $installed = Join-Path (Get-RosterRoot) 'roster\roster.json'
+  $rosterStatus.Text = $(if (Test-Path $installed) { 'Custom roster is installed.' } else { 'Optional. Set NHL3ON3_ROSTER_URL, then download.' })
+  $rosterButton.Add_Click({
+    $rosterButton.Enabled = $false
+    $rosterStatus.Text = 'Downloading roster...'
+    $form.Refresh()
+    try {
+      $dest = Download-Roster
+      $rosterStatus.Text = "Roster installed in $dest"
+    } catch {
+      $rosterStatus.Text = $_.Exception.Message
+      [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'NHL 3 on 3 Arcade', 'OK', 'Error') | Out-Null
+    } finally {
+      $rosterButton.Enabled = $true
+    }
+  })
+  $row = $grid.RowCount
+  $grid.RowCount = $row + 1
+  [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
+  $grid.Controls.Add($rosterButton, 0, $row)
+  $grid.Controls.Add($rosterStatus, 1, $row)
+}
+
 foreach ($grid in $Grids.Values) {
   $grid.RowCount += 1
   [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))

@@ -22,6 +22,9 @@ Online play: tick "Online play" on the launcher's Online tab and set a
 gamertag. The default server is already filled in; no port forwarding is
 needed.
 
+Custom roster: set NHL3ON3_ROSTER_URL to the hosted roster zip, then use
+Download roster on the launcher's Game tab. The pack is not included here.
+
 In game: F11 or Alt+Enter toggles fullscreen.
 
 Folder contents:

@@ -4,7 +4,9 @@
 // plugins and publishes no headers for them, so both are not ported yet.
 // Output stays 16:9 and the headset path stays off.
 
+#include <algorithm>
 #include <atomic>
+#include <string>
 
 #include <rex/logging/log_category.h>
 
@@ -18,9 +20,16 @@ void InstallDrawHooks() {
   REXLOG_DEBUG("[display] GPU draw hooks are not available with this SDK");
 }
 
-void UiSqueeze(float& x, float& y, float&) {
-  x = 1.0f;
-  y = 1.0f;
+// With another shape than 16:9 (direct renderer only) 2D draws keep theirs: narrower in a wide
+// picture, flatter in a tall one. In portrait portrait_ui_position says which part they sit in;
+// 16:10 and 4:3 have them in the middle.
+void UiSqueeze(float& x, float& y, float& centre_y) {
+  const float shape = UltrawideAspect() * 9.0f / 16.0f;
+  const bool on = shape > 0.0f && NHL3_CFG(ultrawide_ui_16x9);
+  x = on ? std::min(1.0f / shape, 1.0f) : 1.0f;
+  y = on ? std::min(shape, 1.0f) : 1.0f;
+  const std::string position = NHL3_CFG(portrait_ui_position);
+  centre_y = UltrawideAspect() >= 1.0f || position == "center" ? 360.0f : position == "bottom" ? 720.0f : 0.0f;
 }
 
 namespace vr {

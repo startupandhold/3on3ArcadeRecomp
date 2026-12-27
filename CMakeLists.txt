@@ -52,6 +52,7 @@ set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_native_renderer.cpp
     src/nhl3on3_gpu_d3d12.cpp
     src/nhl3on3_gpu_vulkan.cpp
+    src/nhl3on3_shader_library.cpp
     src/nhl3on3_chat_keyboard.cpp
     src/nhl3on3_net.cpp
 )
@@ -103,7 +104,7 @@ if(NHL3ON3_SDK_SOURCE)
 
   target_sources(nhl3on3_common PRIVATE src/nhl3on3_xenos_hlsl.cpp
       "${NHL3ON3_SDK_SOURCE}/thirdparty/glslang/StandAlone/ResourceLimits.cpp")
-  target_include_directories(nhl3on3_common PRIVATE "${NHL3ON3_SDK_SOURCE}/src")
+  target_include_directories(nhl3on3_common PRIVATE "${NHL3ON3_SDK_SOURCE}/src" "${NHL3ON3_SDK_SOURCE}/thirdparty/xxHash")
   target_compile_definitions(nhl3on3_common PRIVATE NHL3ON3_HAS_SDK_INTERNALS=1 REX_GPU_XENOS_STATIC)
   target_link_libraries(nhl3on3_common PRIVATE nhl3on3_xenos)
 

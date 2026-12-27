@@ -23,9 +23,9 @@ class Config : public rex::SettingOwner {
 
   // "NHL3on3/Display"
   REX_SETTING(std::string, aspect_ratio, "16:9",
-        "Output aspect ratio: 16:9, 21:9, 32:9, 9:16, 9:21, auto (desktop), or "
+        "Output aspect ratio: 16:9, 16:10, 21:9, 32:9, 9:16, 9:21, auto (desktop), or "
         "W:H / WxH (for example 3440x1440). Wider than 16:9 widens the in-game "
-        "camera; narrower (portrait) makes it taller",
+        "camera; narrower (16:10, 4:3, portrait) makes it taller",
                kRequiresRestart);
   REX_SETTING(std::string, ultrawide_fov, "hor+",
         "How ultrawide widens the 3D view: hor+ (same height, more to the "

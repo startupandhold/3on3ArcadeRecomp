@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace nhl3on3 {
 
@@ -11,5 +15,10 @@ namespace nhl3on3 {
 // them. Leaves the files alone if they are not the expected game version.
 // Must run before the runtime opens the game files.
 void ApplyUiPatches(const std::filesystem::path& game_dir);
+
+// The entries of an EA BIG archive whose names end with `suffix`, unpacked. Empty when the archive
+// cannot be read; a damaged entry is left out.
+std::vector<std::pair<std::string, std::vector<uint8_t>>> ReadBigArchive(const std::filesystem::path& path,
+                                                                         const std::string& suffix);
 
 }  // namespace nhl3on3

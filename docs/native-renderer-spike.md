@@ -560,7 +560,7 @@ program and its fetches at 303/306/399 were command packets after the end of the
   colour info, +92 depth control, +108 RB_MODECONTROL (4 colour and depth, 5 depth only). Between the two lights it clears depth.
   Clears of a tiled pass come with one tile's viewport (1280x256) and are applied to the full-height target.
   The stencil clear value is assumed to be 0; it is not among the arguments.
-- The resolve's real RB_COPY_CONTROL is in its packet (`copy_control`): source 4 is a depth resolve (skipped: nothing sampled it in
+- The resolve's real RB_COPY_CONTROL is in its packet (`copy_control`): source 4 is a depth resolve (nothing sampled it in
   the traced frames), bits 8 and 9 are the colour and depth clears. The old "always clear after a resolve" is only a fallback.
 - Alpha test (RB_COLORCONTROL +10556, RB_ALPHA_REF +10500) is done at the end of the pixel shader. Stencil state comes from
   RB_DEPTHCONTROL and RB_STENCILREFMASK (+10496); the menus use it for masks.
@@ -582,8 +582,9 @@ program and its fetches at 303/306/399 were command packets after the end of the
 
 - `NHL3_AUTO_FRAME=<n>`: trace and dump the frame n frames after the first worker draw. `NHL3_FRAME_DUMP` frames before that are
   traced too. New trace lines: `PACKET` (every draw packet in the ring, hooked or not), `CLEAR`, `UICONST`, `slot`.
-- 2D textures still have only their base level (aliasing on distant detail), and there is no MSAA.
-- RB_COPY_DEST_INFO's exponent bias and depth resolves are not implemented.
+- To compare: `NHL3_NO_MIPS=1`, `NHL3_NO_MSAA=1`; `NHL3_CHECK_READY=1` translates again every shader that was made ahead.
+- Not seen in a match, so untested: the depth of field effects, which read the depth copy (1B0E0000).
+- Texture sign modes 1 and 2 and the exponent adjustment of a fetch constant are not applied; the log warns if one turns up.
 
 ## Match speed (2026-12-26)
 
@@ -645,3 +646,92 @@ Checked: RTX 3080 on Windows, a match with core and synchronization validation: 
 Uncapped 8.5 ms a match frame on Vulkan, 8.9 ms on Direct3D 12; both 16.67 ms with vsync. Resize,
 minimize and quit on both. Linux (WSL): X11 and Wayland with Mesa's software driver, Release and
 RelWithDebInfo. Not checked: Linux on a real GPU (AMD, Intel, NVIDIA) and the Steam Deck.
+
+## Shaders compiled ahead of time, and Shadergen (2026-12-26)
+
+On the first launch background threads compile the game's shaders (`Precompile` in the renderer,
+`nhl3on3_shader_library.cpp`): the 324 in `boot.big`'s effect files and the 102 in the executable.
+They come from the player's own files, so nothing of the game is shipped, and go to the same disk
+cache as before. Direct3D 12 takes about 19 s, Vulkan about 1 s; later launches 0.1 s.
+
+First launch, worst frame of the first match on an RTX 3080: 3547 ms before; now 142-160 ms on
+Direct3D 12 and 75-84 ms on Vulkan. What is left is not shader compilation.
+
+- A pixel shader is built for each set of interpolators its effect file's vertex shaders write.
+- A vertex shader has no vertex format until the game binds one, and some have up to four. The known
+  ones are in `src/nhl3on3_vertex_layouts.inc`. To add more, play with
+  `NHL3_RECORD_LAYOUTS=<file>`, then put the sorted, distinct lines of both files in the .inc.
+- A shader that was missed is compiled when drawn; the log says `compiled while drawing`.
+- `NHL3_NO_PRECOMPILE=1` turns this off.
+
+ReXGlue 0.16's Shadergen was tried on the same files (its tool runs without moving the project to
+0.16). It finds the same 426 shaders. With its reference layout it builds 201 of the 227 distinct
+ones in the effect files. Its output is not used, because:
+
+- it fixes one vertex layout per shader, and 7 of the 26 vertex shaders matched in a match use several;
+- it expects bindless heaps and shader model 6 on Direct3D 12 and buffer addresses on Vulkan, so both
+  backends would need another binding model;
+- it skips the executable's 64 memory export shaders.
+
+`rexglue shadergen info` and `disasm` are useful to look at a shader by effect file, with the names
+of its constants and samplers. Effect files must be unpacked first (`tools/ea_big.py --extract`).
+
+## Team colours: copies the CPU reads (2026-12-26)
+
+Helmets and gloves were black. At the start of a match the game paints them with its `recolor_*` shaders, copies the picture to
+memory, compresses it to DXT1 **on the CPU** and draws with the result. The copies only existed as host textures, so the game
+compressed zeros. (ReXGlue's renderer needs `readback_resolve = "full"` for the same reason.)
+
+- `WriteToGuest` writes such a copy to guest memory, tiled, before the call returns; `Device::ReadNow` submits and waits in the
+  middle of a frame. About 22 copies while a match loads, 1024x1024 or 512x512; the slowest loading frame takes about 40 ms.
+- `WantedByCpu` decides: colour, at least 512x512, below 1200 wide, never sampled by a draw, and not made more than 8 frames in a
+  row. A CPU-read copy that is smaller than that would still be missed.
+
+## Mipmaps, MSAA, copies (2026-12-26)
+
+- All levels of 2D and cube textures are uploaded (`DescribeTexture` uses the SDK's layout); the small ones share one tile.
+- Targets have the game's own sample count (RB_SURFACE_INFO, +10368): 4x for the scene, 2x for 640x360. Alpha to mask is alpha to
+  coverage. A copy takes one sample, averages two or four, or takes the depth; the exponent bias is applied (always 0 so far).
+- Match start: textures come from 64 MB heaps, shaders and pipelines stay ready in memory. `nhl3on3_pipelines.inc` lists the known
+  pipelines; new ones go to `pipelines.txt` in the cache folder and are made at the next launch. To extend the list, add the lines
+  of that file (sorted, each once).
+
+## Differences from Shadergen's shaders (2026-12-26)
+
+Its HLSL was compared with ours for what the game's shaders use. Fixed:
+
+- **Gamma textures**: the players' colour textures have sign mode 3 for red, green and blue. They were used as they are, so jerseys
+  were pale. `xgamma` applies the console's curve after filtering; `gm` holds four bits for each texture. Jersey colours are now
+  within about 5 of 255 of ReXGlue's picture.
+- The level of a fetch is the sum of the computed one, the register and the bias; the computed one was dropped for reflections.
+  Fetches without a computed level use level 0 plus those two.
+- Texel offsets (8 fetches), level queries (names and numbers on jerseys) and gradient queries (ice) returned nothing or were ignored.
+
+Left as they are: `precise` maths, the reduced precision of square roots, and centroid sampling of vertex colours.
+
+## Resolution, shape, frame rate (2026-12-26)
+
+**Internal resolution** (`render_quality`): the game keeps thinking in 1280x720. `HostSize` gives the size a target is really drawn at
+(1, 2 or 3 times); viewports, clears and copies are converted when they are used. Square targets of 512 and more stay as they are,
+because the CPU reads them back. When there is no memory for a large target the game's own size is used. Vertex shaders move
+everything half a pixel (Direct3D 9 pixel centres); without it the last column and row stayed dark.
+
+**Shape** (`aspect_ratio`, any W:H from 1:4 to 4:1, `auto` = the display's):
+
+- Targets grow along the longer side (21:9 is 1680x720, 9:16 is 1280x2276), so the picture is as sharp as in 16:9.
+- The camera, culling and marker hooks in `nhl3on3_display.cpp` widen the 3D view; they were there already and are on again.
+- 2D draws keep their shape (`ultrawide_ui_16x9`): the ones with a pixel shader in `ultrawide_ui_shaders` get a narrower or flatter
+  viewport. Two exceptions fill the picture: the copy of the finished scene, and a single quad without a detailed texture that
+  covers the whole frame while there is a scene (vignette, fades). Menus without a scene have black sides.
+- Portrait (the top-down cameras, `portrait_ui_position`) means taller than wide. 16:10 and 4:3 keep the game's camera, show more
+  above and below, and have the 2D in the middle.
+- The top-down camera cuts the roof off with a clip distance (`cp`) in every vertex shader. Zeros keep everything.
+- With the SDK's own renderer another shape is still not possible: a warning is logged and the output stays 16:9.
+
+**Frame rate** (`fps_cap`): the SDK's vblank thread sets the pace. `CurrentPresentMode` decides how frames are shown: waiting for the
+display; not waiting when the cap is above the display's rate, since waiting would hold it down; tearing allowed when VSync is off.
+VSync off (`gpu.vsync = false`) also stops the SDK from pacing the vblank, so `HoldFrameRate` keeps the cap at the swap call.
+The match clock runs equally fast at 30, 60 and 120 (about 6.4 game seconds a second).
+
+On Linux the display's size and rate come from SDL. The SDK names that library after the build type (`libSDL3rd.so.0`), so the old
+lookup of `libSDL3.so.0` found nothing and the renderer assumed a 1280x720 window.

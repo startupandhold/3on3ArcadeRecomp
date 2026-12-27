@@ -240,6 +240,21 @@ std::string Build(Bytes& big, Bytes& bh) {
 
 }  // namespace
 
+std::vector<std::pair<std::string, Bytes>> ReadBigArchive(const std::filesystem::path& path,
+                                                          const std::string& suffix) {
+  std::vector<std::pair<std::string, Bytes>> out;
+  const auto big = ReadFile(path);
+  const auto directory = big ? Directory(*big) : std::nullopt;
+  if (!directory) return out;
+  for (const Entry& e : *directory) {
+    if (!e.name.ends_with(suffix)) continue;
+    if (auto data = Unpack(Bytes(big->begin() + e.offset, big->begin() + e.offset + e.size))) {
+      out.emplace_back(e.name, std::move(*data));
+    }
+  }
+  return out;
+}
+
 void ApplyUiPatches(const std::filesystem::path& game_dir) {
   namespace fs = std::filesystem;
   const fs::path big_path = game_dir / "data0.big", bh_path = game_dir / "data0.bh";

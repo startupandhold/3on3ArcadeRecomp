@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 
 #include <rex/utility.h>
 
@@ -19,6 +20,10 @@ namespace nhl3on3::native {
 // whenever the setting changes. Keep the guard. Call while the app configures:
 // the driver is chosen when the modules initialize.
 rex::ScopeGuard ConfigureNativeRenderer();
+
+// Where the game's files are; its shaders are compiled from there in the background. Call before
+// the game starts.
+void SetGameFolder(const std::filesystem::path& folder);
 
 // True when the native renderer draws the frames.
 bool Enabled();

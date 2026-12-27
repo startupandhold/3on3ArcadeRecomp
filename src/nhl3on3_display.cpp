@@ -1,10 +1,9 @@
 // Display options: ultrawide / portrait aspect ratio and convenience
 // render-quality presets.
 //
-// The game always renders into a 1280x720 front buffer. Other aspects are done
-// anamorphically: the camera projection is changed to the target aspect and
-// the presenter stretches the 1280x720 frame to the display, which restores
-// correct proportions (wider for ultrawide, taller for portrait).
+// The game always thinks it renders 1280x720. For another aspect the camera
+// projection is changed here, and the direct renderer draws the frame wider
+// (ultrawide) or taller (portrait), which restores correct proportions.
 
 #include "nhl3on3_display.h"
 
@@ -29,7 +28,12 @@
 #endif
 
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 #include <rex/logging/log_category.h>
+#include <rex/platform/thread.h>
 #include <rex/ppc/hook.h>
 #include <rex/settings_registry.h>
 
@@ -41,9 +45,15 @@
 namespace {
 
 constexpr double kNativeAspect = 16.0 / 9.0;
+
+// Taller than wide. 16:10 and 4:3 are not: they keep the game's camera and show more above and below.
+constexpr bool IsPortrait(float aspect) { return aspect > 0.0f && aspect < 1.0f; }
 constexpr int kGuestHeight = 720;
 
 std::atomic<float> g_camera_aspect{0.0f};
+// Frames a second to hold in HoldFrameRate; 0: the SDK's vblank does it.
+std::atomic<double> g_hold_rate{0.0};
+std::atomic<nhl3on3::PresentMode> g_present_mode{nhl3on3::PresentMode::kVsync};
 
 // VR: the latest eye's view window (tangents), for culling.
 std::atomic<float> g_vr_cull_tan_x{0.0f};
@@ -61,13 +71,50 @@ bool ParsePair(std::string_view text, double& a, double& b) {
   return parse(text.substr(0, sep), a) && parse(text.substr(sep + 1), b);
 }
 
+#if !defined(_WIN32)
+struct DesktopMode {
+  int width = 0, height = 0;
+  double refresh = 0.0;
+};
+
+// The primary display's mode, from the SDL library the SDK's windows use. Zeros when unknown.
+DesktopMode QueryDesktopMode() {
+  struct SdlDisplayMode {  // SDL_DisplayMode
+    uint32_t display, format;
+    int w, h;
+    float pixel_density, refresh_rate;
+    int refresh_numerator, refresh_denominator;
+    void* internal;
+  };
+  static const DesktopMode mode = [] {
+    DesktopMode out;
+    const auto init = reinterpret_cast<bool (*)(uint32_t)>(nhl3on3::SdlFunction("SDL_InitSubSystem"));
+    const auto quit = reinterpret_cast<void (*)(uint32_t)>(nhl3on3::SdlFunction("SDL_QuitSubSystem"));
+    const auto primary = reinterpret_cast<uint32_t (*)()>(nhl3on3::SdlFunction("SDL_GetPrimaryDisplay"));
+    const auto desktop = reinterpret_cast<const SdlDisplayMode* (*)(uint32_t)>(nhl3on3::SdlFunction("SDL_GetDesktopDisplayMode"));
+    constexpr uint32_t kVideo = 0x20;  // SDL_INIT_VIDEO; counted, so the SDK's own start is unaffected
+    if (init && quit && primary && desktop && init(kVideo)) {
+      if (const SdlDisplayMode* m = desktop(primary())) {
+        out = {m->w, m->h, m->refresh_denominator > 0 ? double(m->refresh_numerator) / m->refresh_denominator
+                                                      : double(m->refresh_rate)};
+      }
+      quit(kVideo);
+    }
+    REXLOG_INFO("Display: {}x{}, {:.2f} Hz", out.width, out.height, out.refresh);
+    return out;
+  }();
+  return mode;
+}
+#endif
+
 double DesktopAspect() {
 #if defined(_WIN32)
   int w = GetSystemMetrics(SM_CXSCREEN);
   int h = GetSystemMetrics(SM_CYSCREEN);
   return (w > 0 && h > 0) ? double(w) / double(h) : 0.0;
 #else
-  return 0.0;
+  const DesktopMode mode = QueryDesktopMode();
+  return (mode.width > 0 && mode.height > 0) ? double(mode.width) / double(mode.height) : 0.0;
 #endif
 }
 
@@ -113,8 +160,10 @@ double DisplayRefreshRate() {
       return double(r.Numerator) / double(r.Denominator);
     }
   }
-#endif
   return 0.0;
+#else
+  return QueryDesktopMode().refresh;
+#endif
 }
 
 // Defaults an SDK setting at the title layer, which any value the player gave
@@ -144,7 +193,7 @@ namespace nhl3on3 {
 namespace {
 
 void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
-                  const std::string& aspect_ratio) {
+                  const std::string& aspect_ratio, bool native_renderer) {
   std::string fps = fps_cap;
   // The game fetches textures through constants it never sets up; without this
   // the GPU module rejects those draws. Reading resolves back in full keeps the
@@ -178,6 +227,14 @@ void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
                        : std::format("capped at {:g}", rate > 0.0 ? rate : 60.0),
               present_sync ? "on" : "off (tearing allowed)");
 
+  // gpu.vsync = false also stops the SDK from pacing the vblank, so the cap is held here instead.
+  g_hold_rate = present_sync || unlocked ? 0.0 : (rate > 0.0 ? rate : 60.0);
+
+  // Waiting for the display would hold a higher frame rate down to its refresh rate.
+  const double refresh = DisplayRefreshRate();
+  const bool faster = unlocked || (rate > 0.0 ? rate : 60.0) > (refresh > 0.0 ? refresh : 60.0) + 0.5;
+  g_present_mode = !present_sync ? PresentMode::kTearing : faster ? PresentMode::kNoWait : PresentMode::kVsync;
+
   if (!quality.empty()) {
     int scale = std::clamp(quality[0] - '0', 1, 3);
     SetDefault("gpu.resolution_scale_x", std::to_string(scale));
@@ -203,9 +260,15 @@ void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
     return;
   }
   // Ultrawide and portrait draw the 3D scene and the 2D UI at different
-  // widths, which needs hooks into the GPU command processor. The 0.14 SDK
-  // keeps that inside its Xenos driver, so the output stays 16:9 for now.
-  REXLOG_WARN("aspect_ratio {} is not available with this SDK yet; staying at 16:9", aspect_ratio);
+  // widths. The direct renderer does that; the 0.14 SDK's own renderer has no
+  // place for it.
+  if (!native_renderer) {
+    g_camera_aspect.store(0.0f);
+    REXLOG_WARN("aspect_ratio {} needs the direct renderer (native_renderer); staying at 16:9", aspect_ratio);
+    return;
+  }
+  g_camera_aspect.store(float(aspect));
+  REXLOG_INFO("Aspect ratio: {} ({:.3f})", aspect_ratio, aspect);
 }
 
 }  // namespace
@@ -216,12 +279,29 @@ void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
 // Draw scale and video mode only take effect before the modules initialize.
 rex::ScopeGuard ConfigureDisplay() {
   auto& config = GetConfig();
-  return rex::Bind<std::string, std::string, std::string>(
-      [](const std::string& fps_cap, const std::string& quality, const std::string& aspect_ratio) {
-        ApplyDisplay(fps_cap, quality, aspect_ratio);
+  return rex::Bind<std::string, std::string, std::string, bool>(
+      [](const std::string& fps_cap, const std::string& quality, const std::string& aspect_ratio, bool native) {
+        ApplyDisplay(fps_cap, quality, aspect_ratio, native);
       },
-      config.fps_cap, config.render_quality, config.aspect_ratio);
+      config.fps_cap, config.render_quality, config.aspect_ratio, config.native_renderer);
 }
+
+#if !defined(_WIN32)
+void* SdlFunction(const char* name) {
+  static void* const library = [] {
+    // The SDK names it after the build type. One that is loaded already comes first.
+    for (int flags : {RTLD_NOW | RTLD_NOLOAD, RTLD_NOW}) {
+      for (const char* file : {"libSDL3rd.so.0", "libSDL3.so.0", "libSDL3d.so.0"}) {
+        if (void* found = dlopen(file, flags)) return found;
+      }
+    }
+    return static_cast<void*>(nullptr);
+  }();
+  return library ? dlsym(library, name) : nullptr;
+}
+#endif
+
+PresentMode CurrentPresentMode() { return g_present_mode.load(std::memory_order_relaxed); }
 
 float UltrawideAspect() {
   return g_camera_aspect.load(std::memory_order_relaxed);
@@ -466,6 +546,29 @@ REX_HOOK_RAW(__imp__VdQueryVideoMode) {
   ReportGuestVideoMode(base, mode);
 }
 
+namespace {
+
+// Waits until the next frame is due. A late frame moves the following ones, without catching up.
+void HoldFrameRate() {
+  using Clock = std::chrono::steady_clock;
+  static Clock::time_point next{};
+  const double rate = g_hold_rate.load(std::memory_order_relaxed);
+  if (rate <= 0.0) {
+    return;
+  }
+  const auto interval = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / rate));
+  const Clock::time_point now = Clock::now();
+  if (next > now + interval || next + interval < now) {
+    next = now;
+  }
+  if (next > now) {
+    rex::platform::SleepFor(std::chrono::duration_cast<std::chrono::nanoseconds>(next - now));
+  }
+  next += interval;
+}
+
+}  // namespace
+
 // (swap packet address in the ring, ...)
 REX_HOOK_RAW(__imp__VdSwap) {
   static const nhl3on3::GuestFunc original = nhl3on3::ResolveRuntimeExport("__imp__VdSwap");
@@ -489,6 +592,7 @@ REX_HOOK_RAW(__imp__VdSwap) {
       window_start = Clock::now();
     }
   }
+  HoldFrameRate();
   original(ctx, base);
 }
 
@@ -906,8 +1010,8 @@ void Nhl3on3GameCameraWindowHook(PPCRegister& r25, PPCRegister& f0, PPCRegister&
     return;
   }
   const bool topdown =
-      aspect < float(kNativeAspect) && (NHL3_CFG(portrait_camera) == "topdown" ||
-                                        NHL3_CFG(portrait_camera) == "classic");
+      IsPortrait(aspect) && (NHL3_CFG(portrait_camera) == "topdown" ||
+                             NHL3_CFG(portrait_camera) == "classic");
   const uint8_t* camera = nullptr;
   topdown::Vec3 world_up{};
   if (topdown) {
@@ -985,7 +1089,7 @@ void WidenCullFrustum(uint8_t* frustum) {
     return;
   }
   const std::string portrait_camera = NHL3_CFG(portrait_camera);
-  if (aspect < float(kNativeAspect) &&
+  if (IsPortrait(aspect) &&
       (portrait_camera == "topdown" || portrait_camera == "classic")) {
     // The frustum may come from the game's own camera, which keeps swinging
     // around the rink while ours stays put: open it almost fully so nothing
