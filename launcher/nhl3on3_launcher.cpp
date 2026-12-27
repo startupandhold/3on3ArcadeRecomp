@@ -118,6 +118,7 @@ fs::path g_dir, g_exe, g_config, g_args_path, g_roster_root;
 std::map<std::string, std::string> g_values;  // setting key -> value
 std::string g_args;
 std::string g_roster_status;
+bool g_custom_roster = true;
 
 std::string Trim(const std::string& s) {
   const size_t a = s.find_first_not_of(" \t\r\n");
@@ -185,11 +186,12 @@ void Load() {
   std::stringstream ss;
   ss << f.rdbuf();
   g_args = Trim(ss.str());
+  g_custom_roster = !file.count("custom_roster") || file["custom_roster"] != "false";
 }
 
 bool Save(std::string& error) {
   // team_play was a launcher setting; the server now sizes team play games itself.
-  std::set<std::string> managed = {"team_play"};
+  std::set<std::string> managed = {"team_play", "custom_roster"};
   for (const Setting& s : kSettings) {
     if (s.kind == Kind::Size) {
       managed.insert("window_width");
@@ -217,6 +219,7 @@ bool Save(std::string& error) {
       ours.push_back(std::string(s.key) + " = " + FormatValue(value, s.toml));
     }
   }
+  if (!g_custom_roster) ours.push_back("custom_roster = false");
   if (!ours.empty()) {
     if (!lines.empty()) lines.push_back("");
     lines.push_back(kMarkerLine);
@@ -361,12 +364,42 @@ bool DownloadRoster(std::string& error) {
   return true;
 }
 
+bool RosterInstalled() {
+  std::error_code ec;
+  return fs::is_regular_file(g_roster_root / "roster" / "roster.json", ec);
+}
+
+std::string RosterUrl() {
+  const char* raw = std::getenv("NHL3ON3_ROSTER_URL");
+  return raw ? Trim(raw) : "";
+}
+
+// Play with custom roster downloads the hosted pack when it is missing, and
+// refreshes it when NHL3ON3_ROSTER_URL is set. A failed refresh keeps an
+// already installed pack so Play can still start.
+bool EnsureRoster(std::string& error) {
+  const bool installed = RosterInstalled();
+  if (RosterUrl().empty()) {
+    if (installed) return true;
+    error = "Set NHL3ON3_ROSTER_URL to the hosted roster zip, then try again.";
+    return false;
+  }
+  if (DownloadRoster(error)) return true;
+  if (installed) {
+    g_roster_status = "Using the installed custom roster.";
+    error.clear();
+    return true;
+  }
+  return false;
+}
+
 bool Play(std::string& error) {
   if (access(g_exe.c_str(), X_OK) != 0) {
     error = "nhl3on3 not found (or not executable) in " + g_dir.string();
     return false;
   }
   if (!Save(error)) return false;
+  if (g_custom_roster && !EnsureRoster(error)) return false;
   std::vector<std::string> args = SplitArgs(Trim(g_args));
   args.insert(args.begin(), g_exe.string());
   const pid_t pid = fork();
@@ -470,7 +503,7 @@ bool Frame(SDL_Window* window) {
                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
   const float scale = ImGui::GetStyle().FontScaleDpi;
   const float column = 185 * scale, width = 240 * scale;
-  const float footer = ImGui::GetFrameHeightWithSpacing() * 2 + ImGui::GetStyle().ItemSpacing.y * 3;
+  const float footer = ImGui::GetFrameHeightWithSpacing() * 3 + ImGui::GetStyle().ItemSpacing.y * 4;
   bool keep_open = true;
 
   ImGui::BeginChild("tabs", ImVec2(0, -footer));
@@ -489,22 +522,12 @@ bool Frame(SDL_Window* window) {
           ImGui::Spacing();
           ImGui::Separator();
           ImGui::Spacing();
-          if (ImGui::Button("Download roster")) {
-            std::string roster_error;
-            if (!DownloadRoster(roster_error)) {
-              g_roster_status = roster_error;
-              SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NHL 3 on 3 Arcade",
-                                       roster_error.c_str(), window);
-            }
-          }
-          if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-            ImGui::SetTooltip("Downloads the custom roster zip from NHL3ON3_ROSTER_URL.\n"
-                              "The pack is not stored in the game download.");
-          }
           if (!g_roster_status.empty()) {
             ImGui::TextWrapped("%s", g_roster_status.c_str());
+          } else if (RosterInstalled()) {
+            ImGui::TextWrapped("Custom roster is installed. Play uses it when the box beside Play is on.");
           } else {
-            ImGui::TextWrapped("Optional custom roster. Set NHL3ON3_ROSTER_URL, then download.");
+            ImGui::TextWrapped("Play downloads the custom roster from NHL3ON3_ROSTER_URL when that box is on.");
           }
         }
         ImGui::EndTabItem();
@@ -523,10 +546,17 @@ bool Frame(SDL_Window* window) {
     ImGui::SetTooltip("Passed to nhl3on3 as-is, for example --log_fps=true --latency_probe=true");
   }
 
+  ImGui::Checkbox("Play with custom roster", &g_custom_roster);
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+    ImGui::SetTooltip("On by default. Play downloads the hosted roster from NHL3ON3_ROSTER_URL\n"
+                      "when needed, then starts the game with that pack. Uncheck to play stock.");
+  }
+
   const ImVec2 button(80 * scale, 0);
   if (ImGui::Button("Defaults", button)) {
     for (const Setting& s : kSettings) g_values[s.key] = s.default_value;
     g_args.clear();
+    g_custom_roster = true;
   }
   const float right = ImGui::GetContentRegionMax().x;
   ImGui::SameLine(right - button.x * 2 - 10 * scale - ImGui::GetStyle().ItemSpacing.x);
@@ -580,7 +610,7 @@ int main(int, char**) {
   g_args_path = data_dir / "nhl3on3_launcher_args.txt";
   g_roster_root = data_dir;
   Load();
-  if (fs::is_regular_file(g_roster_root / "roster" / "roster.json")) {
+  if (RosterInstalled()) {
     g_roster_status = "Custom roster is installed.";
   }
 
@@ -600,7 +630,7 @@ int main(int, char**) {
   LoadFont(16);
 
   std::string error;
-  if (!launcher_window::Open("NHL 3 on 3 Arcade", int(490 * scale), int(440 * scale), error)) {
+  if (!launcher_window::Open("NHL 3 on 3 Arcade", int(490 * scale), int(470 * scale), error)) {
     std::fprintf(stderr, "%s\n", error.c_str());
     error = "The launcher couldn't start: " + error +
             "\n\nYou can still edit nhl3on3.toml by hand and run nhl3on3 directly.";

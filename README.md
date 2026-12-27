@@ -115,13 +115,14 @@ that differ from the defaults and keeps any other lines you add by hand.
 | --- | --- |
 | Display | Fullscreen, window size, monitor, aspect ratio (16:9, 16:10, 21:9, 32:9, auto or custom), frame rate cap (60 to 240 or unlocked), VSync |
 | Graphics | Internal resolution (720p, 1440p, 2160p), anisotropic filtering, native 2x MSAA, direct renderer (experimental), direct renderer API (Auto, Direct3D 12, Vulkan) |
-| Game | Skip intro movie, mute audio, controller backend (Windows), keyboard as controller, download custom roster |
+| Game | Skip intro movie, mute audio, controller backend (Windows), keyboard as controller |
 | Online | Online play, gamertag, server, connect through server, advertised IP |
 
-The optional custom roster is not in git or in the game archives. Set
-`NHL3ON3_ROSTER_URL` to the hosted roster zip, then use **Download roster**
-on the launcher's Game tab. The pack is installed as `roster/` beside the
-game.
+**Play with custom roster** sits beside Play and is on by default. Set
+`NHL3ON3_ROSTER_URL` to the hosted roster zip. Play then downloads the pack
+if needed and starts the game with it. The pack is installed as `roster/`
+beside the game. Uncheck the box to play the stock arcade roster. The custom
+roster is not in git or in the game archives.
 
 Anything else can go in **Extra arguments** (for example `--log_fps=true`),
 which is passed to the game as-is.

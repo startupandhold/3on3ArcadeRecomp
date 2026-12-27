@@ -11,8 +11,9 @@ kept in this folder.
    first time you play.
 
 2. Start "NHL3on3 Launcher.bat". Pick your settings (display, graphics,
-   online gamertag) and press Play. The settings are saved to nhl3on3.toml.
-   You can also run nhl3on3.exe directly, which uses the saved settings.
+   online gamertag) and press Play. Play with custom roster is on by
+   default. The settings are saved to nhl3on3.toml. You can also run
+   nhl3on3.exe directly, which uses the saved settings.
 
 Requirements: 64-bit Windows 10 or 11, a CPU with AVX2 (Intel Haswell / AMD
 Ryzen or newer), and a GPU with Direct3D 12 support. A controller is
@@ -22,8 +23,9 @@ Online play: tick "Online play" on the launcher's Online tab and set a
 gamertag. The default server is already filled in; no port forwarding is
 needed.
 
-Custom roster: set NHL3ON3_ROSTER_URL to the hosted roster zip, then use
-Download roster on the launcher's Game tab. The pack is not included here.
+Custom roster: set NHL3ON3_ROSTER_URL to the hosted roster zip. Play with
+custom roster is on by default and downloads the pack when needed. Uncheck
+it to play the stock arcade roster. The pack is not included here.
 
 In game: F11 or Alt+Enter toggles fullscreen.
 

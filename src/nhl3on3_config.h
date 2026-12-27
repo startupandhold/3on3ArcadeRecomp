@@ -179,6 +179,9 @@ class Config : public rex::SettingOwner {
   // "NHL3on3/General"
   REX_SETTING(bool, skip_intro, true,
         "Skip the EA Sports Freestyle intro movie at boot");
+  REX_SETTING(bool, custom_roster, true,
+        "Apply the custom roster pack when roster/roster.json is present. "
+        "Off restores the stock arcade roster");
   REX_SETTING(std::string, menu_renames, "XBOX LIVE=ONLINE MULTIPLAYER",
         "Front-end text replacements, 'OLD=NEW' pairs separated by ';'. "
         "Matches whole localized strings exactly (they are upper case)");

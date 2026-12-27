@@ -19,7 +19,7 @@ void RegisterConfig(rex::SettingsRegistry& registry) {
     return;
   }
   // Releases before the 0.14 SDK kept every setting at the top of nhl3on3.toml.
-  constexpr std::array<std::string_view, 58> kFlatNames = {
+  constexpr std::array<std::string_view, 59> kFlatNames = {
     "aspect_ratio",
     "ultrawide_fov",
     "portrait_camera",
@@ -60,6 +60,7 @@ void RegisterConfig(rex::SettingsRegistry& registry) {
     "restore_game_settings",
     "play_goalie",
     "skip_intro",
+    "custom_roster",
     "menu_renames",
     "log_ui_text",
     "log_ui_trace",

@@ -6,6 +6,8 @@
 
 #include "nhl3on3_roster.h"
 
+#include "nhl3on3_config.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1318,12 +1320,43 @@ void Apply(const fs::path& game_dir, const fs::path& roster_path) {
   REXLOG_INFO("[roster] applied {} players from {}", applied.size(), roster_path.string());
 }
 
+void RestoreStock(const fs::path& game_dir) {
+  std::error_code ec;
+  const fs::path state = game_dir / kStateName;
+  if (!fs::is_regular_file(state, ec)) return;
+
+  const fs::path big_path = game_dir / "data0.big", bh_path = game_dir / "data0.bh";
+  const fs::path db_path = game_dir / "db" / "nhlng.db";
+  const fs::path big_base = fs::path(big_path.string() + ".preroster");
+  const fs::path bh_base = fs::path(bh_path.string() + ".preroster");
+  const fs::path db_base = fs::path(db_path.string() + ".orig");
+  if (!fs::is_regular_file(big_base, ec) || !fs::is_regular_file(bh_base, ec)) {
+    REXLOG_ERROR("[roster] stock restore skipped: pre-roster backups are missing");
+    return;
+  }
+  fs::copy_file(big_base, big_path, fs::copy_options::overwrite_existing, ec);
+  if (!ec) fs::copy_file(bh_base, bh_path, fs::copy_options::overwrite_existing, ec);
+  if (!ec && fs::is_regular_file(db_base, ec)) {
+    fs::copy_file(db_base, db_path, fs::copy_options::overwrite_existing, ec);
+  }
+  if (ec) {
+    REXLOG_ERROR("[roster] could not restore the stock roster");
+    return;
+  }
+  fs::remove(state, ec);
+  REXLOG_INFO("[roster] restored the stock arcade roster");
+}
+
 }  // namespace
 
 void ApplyRoster(const fs::path& game_dir) {
   g_online_id = "stock";
   std::error_code ec;
   if (game_dir.empty() || !fs::is_regular_file(game_dir / "data0.big", ec)) return;
+  if (!NHL3_CFG(custom_roster)) {
+    RestoreStock(game_dir);
+    return;
+  }
   const fs::path roster = FindRosterJson();
   if (roster.empty()) return;
   try {

@@ -133,6 +133,17 @@
       "defaults": { "skip_intro": "true" }
     },
     {
+      "id": "custom_roster",
+      "label": "Custom roster",
+      "group": "Game",
+      "help": "On by default. Applies the custom roster pack when it is installed. Off plays the stock arcade roster.",
+      "choices": [
+        { "label": "On", "set": { "custom_roster": "true" } },
+        { "label": "Off", "set": { "custom_roster": "false" } }
+      ],
+      "defaults": { "custom_roster": "true" }
+    },
+    {
       "id": "online",
       "label": "Online play",
       "group": "Online",

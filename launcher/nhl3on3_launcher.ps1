@@ -109,7 +109,7 @@ function Format-Value($value, $toml) {
 
 function Write-Config($values) {
   # team_play was a launcher setting; the server now sizes team play games itself.
-  $managed = @{ 'team_play' = $true }
+  $managed = @{ 'team_play' = $true; 'custom_roster' = $true }
   foreach ($s in $Settings) {
     if ($s.Kind -eq 'size') {
       $managed['window_width'] = $true
@@ -146,6 +146,9 @@ function Write-Config($values) {
     } else {
       $ours.Add("$($s.Key) = $(Format-Value $value $s.Toml)")
     }
+  }
+  if (-not $script:CustomRoster) {
+    $ours.Add('custom_roster = false')
   }
   if ($ours.Count -gt 0) {
     if ($lines.Count -gt 0) {
@@ -286,7 +289,7 @@ $form = New-Object System.Windows.Forms.Form
 $form.Text = 'NHL 3 on 3 Arcade'
 $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
 $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-$form.ClientSize = New-Object System.Drawing.Size(452, 474)
+$form.ClientSize = New-Object System.Drawing.Size(452, 506)
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
 $form.StartPosition = 'CenterScreen'
@@ -310,7 +313,7 @@ $form.Controls.Add($content)
 
 $footer = New-Object System.Windows.Forms.Panel
 $footer.Dock = 'Bottom'
-$footer.Height = 92
+$footer.Height = 124
 $form.Controls.Add($footer)
 
 $strip = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -571,39 +574,41 @@ function Download-Roster {
   }
 }
 
+function Test-RosterInstalled {
+  return Test-Path (Join-Path (Get-RosterRoot) 'roster\roster.json')
+}
+
+function Get-RosterUrl {
+  if ($env:NHL3ON3_ROSTER_URL) { return $env:NHL3ON3_ROSTER_URL.Trim() }
+  return ''
+}
+
+function Ensure-Roster {
+  $installed = Test-RosterInstalled
+  if (-not (Get-RosterUrl)) {
+    if ($installed) { return }
+    throw 'Set NHL3ON3_ROSTER_URL to the hosted roster zip, then try again.'
+  }
+  try {
+    [void](Download-Roster)
+  } catch {
+    if ($installed) { return }
+    throw
+  }
+}
+
+$rosterStatus = New-Object System.Windows.Forms.Label
+$rosterStatus.AutoSize = $true
+$rosterStatus.ForeColor = $Theme.Muted
+$rosterStatus.Margin = New-Object System.Windows.Forms.Padding(0, 7, 0, 7)
+$rosterStatus.Text = $(if (Test-RosterInstalled) { 'Custom roster is installed. Play uses it when the box beside Play is on.' } else { 'Play downloads the custom roster from NHL3ON3_ROSTER_URL when that box is on.' })
 if ($Grids.Contains('Game')) {
   $grid = $Grids['Game']
-  $rosterButton = New-Object System.Windows.Forms.Button
-  $rosterButton.Text = 'DOWNLOAD ROSTER'
-  $rosterButton.Size = New-Object System.Drawing.Size(160, 28)
-  $rosterButton.Anchor = 'Left'
-  Set-ButtonStyle $rosterButton $Theme.Button $Theme.ButtonHover $Theme.Text
-  $tip.SetToolTip($rosterButton, 'Downloads the custom roster zip from NHL3ON3_ROSTER_URL. The pack is not stored in the game download.')
-  $rosterStatus = New-Object System.Windows.Forms.Label
-  $rosterStatus.AutoSize = $true
-  $rosterStatus.ForeColor = $Theme.Muted
-  $rosterStatus.Margin = New-Object System.Windows.Forms.Padding(0, 7, 0, 7)
-  $installed = Join-Path (Get-RosterRoot) 'roster\roster.json'
-  $rosterStatus.Text = $(if (Test-Path $installed) { 'Custom roster is installed.' } else { 'Optional. Set NHL3ON3_ROSTER_URL, then download.' })
-  $rosterButton.Add_Click({
-    $rosterButton.Enabled = $false
-    $rosterStatus.Text = 'Downloading roster...'
-    $form.Refresh()
-    try {
-      $dest = Download-Roster
-      $rosterStatus.Text = "Roster installed in $dest"
-    } catch {
-      $rosterStatus.Text = $_.Exception.Message
-      [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'NHL 3 on 3 Arcade', 'OK', 'Error') | Out-Null
-    } finally {
-      $rosterButton.Enabled = $true
-    }
-  })
   $row = $grid.RowCount
   $grid.RowCount = $row + 1
   [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('AutoSize')))
-  $grid.Controls.Add($rosterButton, 0, $row)
-  $grid.Controls.Add($rosterStatus, 1, $row)
+  $grid.Controls.Add($rosterStatus, 0, $row)
+  $grid.SetColumnSpan($rosterStatus, 2)
 }
 
 foreach ($grid in $Grids.Values) {
@@ -626,6 +631,17 @@ $argsBox.BackColor = $Theme.Input
 $argsBox.ForeColor = $Theme.Text
 $tip.SetToolTip($argsBox, 'Passed to nhl3on3.exe as-is, for example --log_fps=true --latency_probe=true')
 $footer.Controls.Add($argsBox)
+
+$script:CustomRoster = $true
+$rosterCheck = New-Object System.Windows.Forms.CheckBox
+$rosterCheck.Text = 'Play with custom roster'
+$rosterCheck.AutoSize = $true
+$rosterCheck.Checked = $true
+$rosterCheck.ForeColor = $Theme.Text
+$rosterCheck.Location = New-Object System.Drawing.Point(12, 42)
+$tip.SetToolTip($rosterCheck, "On by default. Play downloads the hosted roster from NHL3ON3_ROSTER_URL when needed, then starts the game with that pack. Uncheck to play stock.")
+$rosterCheck.Add_CheckedChanged({ $script:CustomRoster = $rosterCheck.Checked })
+$footer.Controls.Add($rosterCheck)
 
 function Set-Control($s, $value) {
   $c = $Controls[$s.Key]
@@ -680,6 +696,8 @@ function Load-Form {
   if (Test-Path $ArgsPath) {
     $argsBox.Text = (Get-Content -LiteralPath $ArgsPath -Raw).Trim()
   }
+  $rosterCheck.Checked = -not ($values.ContainsKey('custom_roster') -and $values['custom_roster'] -eq 'false')
+  $script:CustomRoster = $rosterCheck.Checked
 }
 
 function Save-Form {
@@ -699,7 +717,7 @@ function Save-Form {
 function New-Button($text, $x, $width) {
   $b = New-Object System.Windows.Forms.Button
   $b.Text = $text
-  $b.Location = New-Object System.Drawing.Point($x, 48)
+  $b.Location = New-Object System.Drawing.Point($x, 80)
   $b.Size = New-Object System.Drawing.Size($width, 32)
   Set-ButtonStyle $b $Theme.Button $Theme.ButtonHover $Theme.Text
   $footer.Controls.Add($b)
@@ -713,6 +731,7 @@ $defaultsButton.Add_Click({
     Set-Control $s $s.Default
   }
   $argsBox.Text = ''
+  $rosterCheck.Checked = $true
 })
 
 $saveButton = New-Button 'SAVE' 244 90
@@ -733,6 +752,13 @@ $playButton.Add_Click({
   }
   try {
     Save-Form
+    if ($rosterCheck.Checked) {
+      $playButton.Enabled = $false
+      $rosterStatus.Text = 'Preparing custom roster...'
+      $form.Refresh()
+      Ensure-Roster
+      $rosterStatus.Text = 'Custom roster is installed.'
+    }
     $params = @{ FilePath = $Exe; WorkingDirectory = $Dir }
     if ($argsBox.Text.Trim()) {
       $params.ArgumentList = $argsBox.Text.Trim()
@@ -740,7 +766,8 @@ $playButton.Add_Click({
     Start-Process @params
     $form.Close()
   } catch {
-    [System.Windows.Forms.MessageBox]::Show("Couldn't start the game: $_", $form.Text) | Out-Null
+    $playButton.Enabled = $true
+    [System.Windows.Forms.MessageBox]::Show("$_", $form.Text) | Out-Null
   }
 })
 $form.AcceptButton = $playButton
