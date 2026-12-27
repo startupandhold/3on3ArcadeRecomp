@@ -516,13 +516,12 @@ function Get-RosterRoot {
   return $Dir
 }
 
+$DefaultRosterUrl = 'https://github.com/startupandhold/3on3ArcadeRecomp/releases/download/roster/NHL3on3-roster.zip'
+
 function Download-Roster {
-  $url = if ($env:NHL3ON3_ROSTER_URL) { $env:NHL3ON3_ROSTER_URL.Trim() } else { '' }
-  if (-not $url) {
-    throw 'Set NHL3ON3_ROSTER_URL to the hosted roster zip, then try again.'
-  }
+  $url = Get-RosterUrl
   if ($url -notmatch '^https?://') {
-    throw 'NHL3ON3_ROSTER_URL must be an http or https URL.'
+    throw 'The roster URL must be an http or https URL.'
   }
 
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('nhl3on3-roster-' + [guid]::NewGuid())
@@ -580,15 +579,11 @@ function Test-RosterInstalled {
 
 function Get-RosterUrl {
   if ($env:NHL3ON3_ROSTER_URL) { return $env:NHL3ON3_ROSTER_URL.Trim() }
-  return ''
+  return $DefaultRosterUrl
 }
 
 function Ensure-Roster {
   $installed = Test-RosterInstalled
-  if (-not (Get-RosterUrl)) {
-    if ($installed) { return }
-    throw 'Set NHL3ON3_ROSTER_URL to the hosted roster zip, then try again.'
-  }
   try {
     [void](Download-Roster)
   } catch {
@@ -601,7 +596,7 @@ $rosterStatus = New-Object System.Windows.Forms.Label
 $rosterStatus.AutoSize = $true
 $rosterStatus.ForeColor = $Theme.Muted
 $rosterStatus.Margin = New-Object System.Windows.Forms.Padding(0, 7, 0, 7)
-$rosterStatus.Text = $(if (Test-RosterInstalled) { 'Custom roster is installed. Play uses it when the box beside Play is on.' } else { 'Play downloads the custom roster from NHL3ON3_ROSTER_URL when that box is on.' })
+$rosterStatus.Text = $(if (Test-RosterInstalled) { 'Custom roster is installed. Play uses it when the box beside Play is on.' } else { 'Play downloads the custom roster when that box is on.' })
 if ($Grids.Contains('Game')) {
   $grid = $Grids['Game']
   $row = $grid.RowCount
@@ -639,7 +634,7 @@ $rosterCheck.AutoSize = $true
 $rosterCheck.Checked = $true
 $rosterCheck.ForeColor = $Theme.Text
 $rosterCheck.Location = New-Object System.Drawing.Point(12, 42)
-$tip.SetToolTip($rosterCheck, "On by default. Play downloads the hosted roster from NHL3ON3_ROSTER_URL when needed, then starts the game with that pack. Uncheck to play stock.")
+$tip.SetToolTip($rosterCheck, "On by default. Play downloads the hosted custom roster, then starts the game with that pack. Uncheck to play stock.")
 $rosterCheck.Add_CheckedChanged({ $script:CustomRoster = $rosterCheck.Checked })
 $footer.Controls.Add($rosterCheck)
 

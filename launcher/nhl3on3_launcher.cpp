@@ -284,18 +284,23 @@ bool HttpUrl(const std::string& url) {
   return url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0;
 }
 
-// Pulls NHL3on3-roster.zip from NHL3ON3_ROSTER_URL and installs roster/ next
-// to the game, or in RecompLauncher's data folder. Only the pack files the
-// game reads are kept: roster.json, version.txt, README.txt, headshots/*.png.
-bool DownloadRoster(std::string& error) {
+constexpr const char* kDefaultRosterUrl =
+    "https://github.com/startupandhold/3on3ArcadeRecomp/releases/download/roster/NHL3on3-roster.zip";
+
+std::string RosterUrl() {
   const char* raw = std::getenv("NHL3ON3_ROSTER_URL");
   const std::string url = raw ? Trim(raw) : "";
-  if (url.empty()) {
-    error = "Set NHL3ON3_ROSTER_URL to the hosted roster zip, then try again.";
-    return false;
-  }
+  return url.empty() ? kDefaultRosterUrl : url;
+}
+
+// Pulls NHL3on3-roster.zip from the hosted roster release and installs
+// roster/ next to the game, or in RecompLauncher's data folder.
+// NHL3ON3_ROSTER_URL overrides the built-in URL. Only the pack files the
+// game reads are kept: roster.json, version.txt, README.txt, headshots/*.png.
+bool DownloadRoster(std::string& error) {
+  const std::string url = RosterUrl();
   if (!HttpUrl(url)) {
-    error = "NHL3ON3_ROSTER_URL must be an http or https URL.";
+    error = "The roster URL must be an http or https URL.";
     return false;
   }
 
@@ -308,7 +313,7 @@ bool DownloadRoster(std::string& error) {
   fs::create_directories(incoming / "headshots", ec);
 
   if (Run({"curl", "-fsSL", "--max-time", "180", "-o", zip.string(), url}) != 0) {
-    error = "Couldn't download the roster from NHL3ON3_ROSTER_URL.";
+    error = "Couldn't download the custom roster.";
     fs::remove_all(tmp, ec);
     return false;
   }
@@ -369,21 +374,10 @@ bool RosterInstalled() {
   return fs::is_regular_file(g_roster_root / "roster" / "roster.json", ec);
 }
 
-std::string RosterUrl() {
-  const char* raw = std::getenv("NHL3ON3_ROSTER_URL");
-  return raw ? Trim(raw) : "";
-}
-
-// Play with custom roster downloads the hosted pack when it is missing, and
-// refreshes it when NHL3ON3_ROSTER_URL is set. A failed refresh keeps an
-// already installed pack so Play can still start.
+// Play with custom roster downloads the hosted pack. A failed refresh keeps
+// an already installed pack so Play can still start.
 bool EnsureRoster(std::string& error) {
   const bool installed = RosterInstalled();
-  if (RosterUrl().empty()) {
-    if (installed) return true;
-    error = "Set NHL3ON3_ROSTER_URL to the hosted roster zip, then try again.";
-    return false;
-  }
   if (DownloadRoster(error)) return true;
   if (installed) {
     g_roster_status = "Using the installed custom roster.";
@@ -527,7 +521,7 @@ bool Frame(SDL_Window* window) {
           } else if (RosterInstalled()) {
             ImGui::TextWrapped("Custom roster is installed. Play uses it when the box beside Play is on.");
           } else {
-            ImGui::TextWrapped("Play downloads the custom roster from NHL3ON3_ROSTER_URL when that box is on.");
+            ImGui::TextWrapped("Play downloads the custom roster when that box is on.");
           }
         }
         ImGui::EndTabItem();
@@ -548,8 +542,8 @@ bool Frame(SDL_Window* window) {
 
   ImGui::Checkbox("Play with custom roster", &g_custom_roster);
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-    ImGui::SetTooltip("On by default. Play downloads the hosted roster from NHL3ON3_ROSTER_URL\n"
-                      "when needed, then starts the game with that pack. Uncheck to play stock.");
+    ImGui::SetTooltip("On by default. Play downloads the hosted custom roster,\n"
+                      "then starts the game with that pack. Uncheck to play stock.");
   }
 
   const ImVec2 button(80 * scale, 0);

@@ -118,11 +118,11 @@ that differ from the defaults and keeps any other lines you add by hand.
 | Game | Skip intro movie, mute audio, controller backend (Windows), keyboard as controller |
 | Online | Online play, gamertag, server, connect through server, advertised IP |
 
-**Play with custom roster** sits beside Play and is on by default. Set
-`NHL3ON3_ROSTER_URL` to the hosted roster zip. Play then downloads the pack
-if needed and starts the game with it. The pack is installed as `roster/`
-beside the game. Uncheck the box to play the stock arcade roster. The custom
-roster is not in git or in the game archives.
+**Play with custom roster** sits beside Play and is on by default. Play
+downloads the hosted roster zip, installs it as `roster/` beside the game,
+and starts with that pack. Uncheck the box to play the stock arcade roster.
+The custom roster is not in git or in the game archives.
+`NHL3ON3_ROSTER_URL` can override the built-in download URL.
 
 Anything else can go in **Extra arguments** (for example `--log_fps=true`),
 which is passed to the game as-is.
