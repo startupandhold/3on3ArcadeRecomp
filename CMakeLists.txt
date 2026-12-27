@@ -46,6 +46,7 @@ set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_dist_trace.cpp
     src/nhl3on3_lockstep_relay.cpp
     src/nhl3on3_team_lobby.cpp
+    src/nhl3on3_audio.cpp
     src/nhl3on3_display.cpp
     src/nhl3on3_gpu_pending.cpp
     src/nhl3on3_d3d_spike.cpp
