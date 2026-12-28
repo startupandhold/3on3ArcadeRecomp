@@ -524,7 +524,9 @@ function Download-Roster {
     throw 'The roster URL must be an http or https URL.'
   }
 
-  $tmp = Join-Path ([IO.Path]::GetTempPath()) ('nhl3on3-roster-' + [guid]::NewGuid())
+  $root = Get-RosterRoot
+  $tmp = Join-Path $root 'roster-download'
+  if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
   New-Item -ItemType Directory -Force -Path $tmp | Out-Null
   $zipPath = Join-Path $tmp 'roster.zip'
   $incoming = Join-Path $tmp 'incoming'
@@ -560,7 +562,6 @@ function Download-Roster {
       throw 'The downloaded zip has no roster.json.'
     }
 
-    $root = Get-RosterRoot
     $dest = Join-Path $root 'roster'
     $backup = Join-Path $root 'roster.old'
     if (Test-Path $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }

@@ -42,6 +42,20 @@
       "defaults": { "fullscreen": "true" }
     },
     {
+      "id": "aspect_ratio",
+      "label": "Aspect ratio",
+      "group": "Display",
+      "help": "Wider than 16:9 widens the in-game camera. Anything other than 16:9 needs Direct renderer. Auto matches the desktop.",
+      "choices": [
+        { "label": "16:9", "set": { "aspect_ratio": "\"16:9\"" } },
+        { "label": "16:10", "set": { "aspect_ratio": "\"16:10\"" } },
+        { "label": "21:9", "set": { "aspect_ratio": "\"21:9\"" } },
+        { "label": "32:9", "set": { "aspect_ratio": "\"32:9\"" } },
+        { "label": "Auto", "set": { "aspect_ratio": "\"auto\"" } }
+      ],
+      "defaults": { "aspect_ratio": "\"16:9\"" }
+    },
+    {
       "id": "resolution",
       "label": "Internal resolution",
       "group": "Graphics",

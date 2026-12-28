@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <cfloat>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -284,6 +285,84 @@ bool HttpUrl(const std::string& url) {
   return url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0;
 }
 
+// curl/wget write the zip to stdout and this process writes the file, so a
+// confined curl (snap) never has to open the destination path.
+bool DownloadUrl(const std::string& url, const fs::path& dest, std::string& error) {
+  int fds[2];
+  if (pipe(fds) != 0) {
+    error = "Couldn't download the custom roster.";
+    return false;
+  }
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(fds[0]);
+    close(fds[1]);
+    error = "Couldn't download the custom roster.";
+    return false;
+  }
+  if (pid == 0) {
+    close(fds[0]);
+    dup2(fds[1], STDOUT_FILENO);
+    close(fds[1]);
+    execlp("curl", "curl", "-fsSL", "--max-time", "180", url.c_str(), static_cast<char*>(nullptr));
+    execlp("wget", "wget", "-q", "-O", "-", "--timeout=180", url.c_str(), static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  close(fds[1]);
+
+  std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+  if (!out) {
+    close(fds[0]);
+    waitpid(pid, nullptr, 0);
+    error = "Couldn't write the roster download to " + dest.string();
+    return false;
+  }
+
+  char buf[1 << 16];
+  bool write_ok = true;
+  while (true) {
+    const ssize_t n = read(fds[0], buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      write_ok = false;
+      break;
+    }
+    if (n == 0) break;
+    out.write(buf, n);
+    if (!out) {
+      write_ok = false;
+      break;
+    }
+  }
+  close(fds[0]);
+  out.close();
+
+  int status = 0;
+  waitpid(pid, &status, 0);
+  std::error_code ec;
+  const bool downloaded = WIFEXITED(status) && WEXITSTATUS(status) == 0 && write_ok &&
+                          fs::is_regular_file(dest, ec) && fs::file_size(dest, ec) > 0;
+  if (!downloaded) {
+    error = "Couldn't download the custom roster to " + dest.string();
+    return false;
+  }
+  return true;
+}
+
+// rename() fails across filesystems, which is normal when the install is on
+// another mount than the download folder.
+bool MovePath(const fs::path& from, const fs::path& to) {
+  std::error_code ec;
+  fs::rename(from, to, ec);
+  if (!ec) return true;
+  fs::remove_all(to, ec);
+  ec.clear();
+  fs::copy(from, to, fs::copy_options::recursive, ec);
+  if (ec) return false;
+  fs::remove_all(from, ec);
+  return fs::exists(to);
+}
+
 constexpr const char* kDefaultRosterUrl =
     "https://github.com/startupandhold/3on3ArcadeRecomp/releases/download/roster/NHL3on3-roster.zip";
 
@@ -305,15 +384,22 @@ bool DownloadRoster(std::string& error) {
   }
 
   std::error_code ec;
-  const fs::path tmp = fs::temp_directory_path(ec) / "nhl3on3-roster-download";
+  fs::create_directories(g_roster_root, ec);
+  // Stage next to the install so the zip stays on the same filesystem as
+  // roster/, and so the download stays inside the game or RecompLauncher data
+  // folder.
+  const fs::path tmp = g_roster_root / "roster-download";
   fs::remove_all(tmp, ec);
-  fs::create_directories(tmp, ec);
+  ec.clear();
   const fs::path zip = tmp / "roster.zip";
   const fs::path incoming = tmp / "incoming";
   fs::create_directories(incoming / "headshots", ec);
+  if (ec) {
+    error = "Couldn't write the roster download to " + tmp.string();
+    return false;
+  }
 
-  if (Run({"curl", "-fsSL", "--max-time", "180", "-o", zip.string(), url}) != 0) {
-    error = "Couldn't download the custom roster.";
+  if (!DownloadUrl(url, zip, error)) {
     fs::remove_all(tmp, ec);
     return false;
   }
@@ -354,11 +440,14 @@ bool DownloadRoster(std::string& error) {
   const fs::path dest = g_roster_root / "roster";
   const fs::path backup = g_roster_root / "roster.old";
   fs::remove_all(backup, ec);
-  if (fs::exists(dest, ec)) fs::rename(dest, backup, ec);
+  if (fs::exists(dest, ec) && !MovePath(dest, backup)) {
+    error = "Couldn't install the roster into " + dest.string();
+    fs::remove_all(tmp, ec);
+    return false;
+  }
   fs::create_directories(g_roster_root, ec);
-  fs::rename(incoming, dest, ec);
-  if (ec || !fs::is_regular_file(dest / "roster.json")) {
-    if (fs::exists(backup)) fs::rename(backup, dest, ec);
+  if (!MovePath(incoming, dest) || !fs::is_regular_file(dest / "roster.json")) {
+    if (fs::exists(backup)) MovePath(backup, dest);
     error = "Couldn't install the roster into " + dest.string();
     fs::remove_all(tmp, ec);
     return false;
