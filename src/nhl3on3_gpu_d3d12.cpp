@@ -268,6 +268,21 @@ class D3D12Device final : public Device {
     return {frame.upload_ptr + at, at, frame.upload.Get()};
   }
 
+  Upload Keep(size_t size) override {
+    if (!kept_ptr_) {
+      if (kept_failed_ || !(kept_ = MakeBuffer(kKeptSize, D3D12_HEAP_TYPE_UPLOAD)) ||
+          FAILED(kept_->Map(0, nullptr, reinterpret_cast<void**>(&kept_ptr_)))) {
+        kept_failed_ = true;
+        return {};
+      }
+    }
+    const size_t at = (kept_used_ + 15) & ~size_t(15);
+    if (at + size > kKeptSize) return {};
+    kept_used_ = at + size;
+    return {kept_ptr_ + at, at, kept_.Get()};
+  }
+  void ReleaseKept() override { kept_used_ = 0; }
+
   Upload AllocTexture(size_t size) override {
     Frame& frame = frames_[index_];
     if (frame.used + size < kUploadSize / 2) return Alloc(size, 512);
@@ -430,7 +445,7 @@ class D3D12Device final : public Device {
       D3D12_SHADER_RESOURCE_VIEW_DESC view = RawBufferView();
       view.Buffer.FirstElement = call.vertices[i].offset / 4;
       view.Buffer.NumElements = UINT((call.vertices[i].size + 3) / 4);
-      device_->CreateShaderResourceView(frame.upload.Get(), &view, dest);
+      device_->CreateShaderResourceView(call.vertices[i].kept ? kept_.Get() : frame.upload.Get(), &view, dest);
     }
     if (!list_ready_) {
       ID3D12DescriptorHeap* heaps[] = {frame.views.Get(), frame.samplers.Get()};
@@ -1043,6 +1058,10 @@ class D3D12Device final : public Device {
   ComPtr<ID3D12Resource> back_buffers_[kFramesInFlight];
   uint32_t width_ = 1, height_ = 1;
   Frame frames_[kFramesInFlight];
+  ComPtr<ID3D12Resource> kept_;
+  uint8_t* kept_ptr_ = nullptr;
+  size_t kept_used_ = 0;
+  bool kept_failed_ = false;
   UINT index_ = 0;
   bool open_ = false, lost_ = false, overflow_logged_ = false;
   ComPtr<ID3D12GraphicsCommandList> list_;

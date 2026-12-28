@@ -42,14 +42,15 @@ struct PipelineRecord {
   uint64_t vs = 0, ps = 0;
   uint32_t blend = 0, color_mask = 0, depth_control = 0, stencil_masks = 0;
   // Culling in bits 0-2, triangle strip in bit 3, samples (their log2) in bits 4-5, alpha to
-  // coverage in bit 6.
+  // coverage in bit 6, no alpha test in bit 7 (where the graphics API makes that a pipeline of its own).
   uint32_t mode = 0;
   auto operator<=>(const PipelineRecord&) const = default;
 };
 constexpr size_t kPipelineNumbers = 9;  // in a line of nhl3on3_pipelines.inc
 std::string PipelineLine(const PipelineRecord& record);
-// The pipelines in nhl3on3_pipelines.inc and in `more`, the numbers of lines in the same form.
-std::vector<PipelineRecord> KnownPipelines(const std::vector<uint32_t>& more);
+// The pipelines in nhl3on3_pipelines.inc and in `more`, the numbers of lines in the same form; each with and
+// without the alpha test if `split_alpha_test`.
+std::vector<PipelineRecord> KnownPipelines(const std::vector<uint32_t>& more, bool split_alpha_test);
 
 // The numbers in a text file of such lines; empty when there is no such file.
 std::vector<uint32_t> ReadNumbers(const std::filesystem::path& path);

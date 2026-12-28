@@ -1352,13 +1352,23 @@ void RestoreStock(const fs::path& game_dir) {
 void ApplyRoster(const fs::path& game_dir) {
   g_online_id = "stock";
   std::error_code ec;
+  if (NHL3_CFG(custom_roster)) {
+    std::string error;
+    if (!EnsureCustomRoster(error)) {
+      REXLOG_ERROR("[roster] download failed: {}",
+                   error.empty() ? "custom roster pack is missing" : error);
+    }
+  }
   if (game_dir.empty() || !fs::is_regular_file(game_dir / "data0.big", ec)) return;
   if (!NHL3_CFG(custom_roster)) {
     RestoreStock(game_dir);
     return;
   }
   const fs::path roster = FindRosterJson();
-  if (roster.empty()) return;
+  if (roster.empty()) {
+    REXLOG_WARN("[roster] custom roster is on, but roster.json was not found");
+    return;
+  }
   try {
     Apply(game_dir, roster);
   } catch (const std::exception& error) {

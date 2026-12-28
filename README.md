@@ -73,11 +73,12 @@ first time you save settings or play.
    on Linux. Choose your settings and press **Play**.
 
 **RecompLauncher** does the same setup for you: it asks for your copy, checks
-the title ID, unpacks it into `game/`, writes the settings, and starts the
-game. Saves, settings, caches and logs then live in RecompLauncher's data
-folder for this game (`recompdata` inside the install). Existing portable
-installs still keep those files beside the executable. The file that
-describes that setup is `recomplauncher.json` in each release
+the title ID, unpacks it into `game/`, writes the settings, downloads the
+custom roster when that setting is on, and starts the game. Saves, settings,
+caches, logs and the roster pack then live in RecompLauncher's data folder
+for this game (`recompdata` inside the install). Existing portable installs
+still keep those files beside the executable. The file that describes that
+setup is `recomplauncher.json` in each release
 ([SDK](https://recomplauncher.com/sdk)). The game also accepts `--game` with
 a package file or a folder that holds `default.xex`.
 
@@ -121,7 +122,9 @@ that differ from the defaults and keeps any other lines you add by hand.
 **Play with custom roster** sits beside Play and is on by default. Play
 downloads the hosted roster zip, installs it as `roster/` beside the game,
 and starts with that pack. Uncheck the box to play the stock arcade roster.
-The custom roster is not in git or in the game archives.
+RecompLauncher's **Custom roster** setting does the same: setup downloads
+the pack into its data folder, and the game fetches it on start if it is
+still missing. The custom roster is not in git or in the game archives.
 `NHL3ON3_ROSTER_URL` can override the built-in download URL.
 
 Anything else can go in **Extra arguments** (for example `--log_fps=true`),
@@ -232,7 +235,7 @@ The project builds against ReXGlue SDK 0.14.0-dev (nightly `1067d550`). It start
 
 - **Ultrawide / portrait output and the Top-down camera**: these need the direct renderer (`native_renderer = true`). With the SDK's own renderer the output stays 16:9 and a warning is logged.
 - **VR (OpenXR)**: stubbed off for the same reason.
-- **Online play**: the SDK no longer exposes the native socket behind a guest socket handle. The datagram relay, lockstep tunnel and stale-error repair are inactive, and the gamertag falls back to `User` unless `online_gamertag` is set. Online play is untested.
+- **Online play**: the SDK no longer exposes the native socket behind a guest socket handle. The datagram relay, lockstep tunnel and stale-error repair are inactive, and the gamertag falls back to `User` unless `online_gamertag` is set. Linux login to the community server works; a full match is still untested.
 - **Linux build and launcher**: rebuilt against 0.14 for desktop Linux and
   Steam Deck.
 - Config keys in `nhl3on3.toml` still work. The SDK maps old names (`fullscreen`, `vsync`, `window_width`, ...) to their new scoped names and logs a notice.

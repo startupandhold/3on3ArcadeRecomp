@@ -735,3 +735,25 @@ The match clock runs equally fast at 30, 60 and 120 (about 6.4 game seconds a se
 
 On Linux the display's size and rate come from SDL. The SDK names that library after the build type (`libSDL3rd.so.0`), so the old
 lookup of `libSDL3.so.0` found nothing and the renderer assumed a 1280x720 window.
+
+## Third round: the Steam Deck (2026-12-28)
+
+The Deck gave about 65 fps. Measured on a stand-in: a Ryzen 3700X (Zen 2, as in the Deck) held to 4 cores / 8 threads, Vulkan,
+Release, uncapped, with the profiler. A match frame of about 600 draws went from 10.7 ms to 7.3 ms. Not measured on a Deck.
+
+- **Textures** were hashed in full in every frame (28 MB). Now `Unchanged` probes a word per kilobyte, and hashes in full every 8th
+  frame, once a texture was the same 8 times. One that ever changed after its upload (glyph caches, movies) is always hashed.
+  Its layout and decoded fetch constant are kept with it (`Describe`).
+- **Vertices** that stay the same go to memory that lasts (`PlaceVertices`, `Device::Keep`, 48 MB); the rest is copied in every frame
+  as before. When that memory is full it is given back as a whole and filled again.
+- `OverwriteProbe` checks a copy's destination more coarsely than before, but its start more closely.
+- `NHL3_VERIFY=1` hashes everything all the same and counts the changes a probe missed: none of 120,000 texture and 60,000 vertex
+  probes. `NHL3_FULL_HASH=1` and `NHL3_NO_KEEP=1` turn the two off, to compare.
+- **Vulkan: alpha test** is a specialization constant. Every pixel shader could discard, which keeps a GPU from settling depth early;
+  draws that do not test alpha now have a pipeline without it (bit 7 of a pipeline's mode). Compiled shaders are `.2.spv` files; the
+  old `.spv` ones are no longer read and can be deleted. No gain could be seen on the RTX 3080; AMD is where it should matter.
+- Vulkan sets viewport, scissor, stencil reference and index buffer only when they change.
+- `[perf]` lines show the GPU's time on Vulkan, the render passes, and texture copies that had to interrupt one (none so far). If `gpu`
+  is near the frame time the GPU is the limit, otherwise the main thread is.
+- Left on the main thread: about 5 ms, of which small textures (bone matrices) and lookups 1.3, descriptors 0.7. The next step would
+  be recording Vulkan commands on a thread of their own.

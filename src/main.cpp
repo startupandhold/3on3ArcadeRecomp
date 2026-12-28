@@ -19,6 +19,9 @@ int RunTitle(const rex::CLIArgList& raw) {
   const auto all = raw.GetAll();
   for (size_t i = 0; i < all.size(); ++i) {
     const std::string& arg = all[i];
+    if (arg == "--prepare-roster") {
+      return nhl3on3::PrepareCustomRoster();
+    }
     if (arg == "--game" && i + 1 < all.size()) {
       nhl3on3::PendingGameArg() = all[++i];
       continue;

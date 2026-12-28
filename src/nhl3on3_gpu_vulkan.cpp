@@ -77,13 +77,15 @@ namespace {
   X(vkDestroySampler) X(vkCmdPipelineBarrier2) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdClearAttachments)  \
   X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdSetViewport) X(vkCmdSetScissor)     \
   X(vkCmdSetStencilReference) X(vkCmdDrawIndexed) X(vkCmdDraw) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage)           \
-  X(vkCmdCopyImageToBuffer)
+  X(vkCmdCopyImageToBuffer) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp2) \
+  X(vkGetQueryPoolResults)
 
 constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkPipelineStageFlags2 kShaderStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 constexpr uint32_t kVertexConstantsBinding = 0, kPixelConstantsBinding = 1, kVertexBufferBinding = 8, kTextureBinding = 16,
                    kSamplerBinding = 64;
 constexpr uint32_t kSetsPerPool = 1024;
+constexpr uint32_t kAlphaTestId = 0;  // the specialization constant that turns a pixel shader's alpha test off
 
 struct FormatInfo {
   VkFormat format;
@@ -190,11 +192,13 @@ class VulkanDevice final : public Device {
     if (device_) {
       vkDeviceWaitIdle(device_);
       white_.reset();
+      Destroy(kept_);
       gray_cube_.reset();
       for (Frame& frame : frames_) {
         FreeRetired(frame);
         Destroy(frame.upload);
         for (VkDescriptorPool pool : frame.pools) vkDestroyDescriptorPool(device_, pool, nullptr);
+        if (frame.times) vkDestroyQueryPool(device_, frame.times, nullptr);
         if (frame.commands) vkDestroyCommandPool(device_, frame.commands, nullptr);
         if (frame.fence) vkDestroyFence(device_, frame.fence, nullptr);
         if (frame.acquired) vkDestroySemaphore(device_, frame.acquired, nullptr);
@@ -221,7 +225,7 @@ class VulkanDevice final : public Device {
   }
 
   const char* name() const override { return "Vulkan"; }
-  const char* shader_extension() const override { return "spv"; }
+  const char* shader_extension() const override { return "2.spv"; }  // 2: with kAlphaTestId
 
   bool Init(const DeviceDesc& desc) {
     if (!LoadLoader() || !MakeInstance(desc) || !MakeSurface(desc.window) || !MakeDevice()) return false;
@@ -247,7 +251,14 @@ class VulkanDevice final : public Device {
                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                 false);
       if (!frame.upload.cpu) return Fail("upload memory");
+      if (desc.timing && properties_.limits.timestampComputeAndGraphics) {
+        VkQueryPoolCreateInfo times{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        times.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        times.queryCount = 2;
+        if (vkCreateQueryPool(device_, &times, nullptr, &frame.times)) return Fail("timestamps");
+      }
     }
+    kept_ = MakeBuffer(kKeptSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);  // without it everything is copied in every frame
     if (!MakePlaceholders()) return Fail("placeholder textures");
     if (!MakeCopyPipelines()) return Fail("copy pipelines");
     MakeSwapchain();
@@ -263,6 +274,11 @@ class VulkanDevice final : public Device {
     index_ = (index_ + 1) % kFramesInFlight;
     Frame& frame = frames_[index_];
     if (!Check(vkWaitForFences(device_, 1, &frame.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences")) return false;
+    if (uint64_t at[2]; frame.timed && !vkGetQueryPoolResults(device_, frame.times, 0, 2, sizeof(at), at, 8, VK_QUERY_RESULT_64_BIT)) {
+      stats_.gpu_ms = double(at[1] - at[0]) * double(properties_.limits.timestampPeriod) * 1e-6;
+    }
+    frame.timed = false;
+    stats_.passes = stats_.late_copies = 0;
     FreeRetired(frame);
     vkResetCommandPool(device_, frame.commands, 0);
     for (VkDescriptorPool pool : frame.pools) vkResetDescriptorPool(device_, pool, 0);
@@ -272,6 +288,10 @@ class VulkanDevice final : public Device {
     frame.more = {};
     overflow_logged_ = false;
     StartCommands(frame);
+    if (frame.times) {
+      vkCmdResetQueryPool(frame.setup, frame.times, 0, 2);
+      vkCmdWriteTimestamp2(frame.setup, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, frame.times, 0);
+    }
     open_ = true;
     return true;
   }
@@ -288,6 +308,14 @@ class VulkanDevice final : public Device {
     frame.used = at + size;
     return {frame.upload.cpu + at, at, frame.upload.buffer};
   }
+
+  Upload Keep(size_t size) override {
+    const size_t at = (kept_used_ + alignment_ - 1) & ~(alignment_ - 1);
+    if (!kept_.cpu || at + size > kKeptSize) return {};
+    kept_used_ = at + size;
+    return {kept_.cpu + at, at, kept_.buffer};
+  }
+  void ReleaseKept() override { kept_used_ = 0; }
 
   Upload AllocTexture(size_t size) override {
     Frame& frame = frames_[index_];
@@ -343,6 +371,7 @@ class VulkanDevice final : public Device {
     // the render pass alone. The bone matrices are rewritten between draws and must stay in order.
     VkCommandBuffer commands = frames_[index_].setup;
     if (t.used_in == serial_) {
+      stats_.late_copies += rendering_;
       EndRendering();
       commands = frames_[index_].main;
     }
@@ -458,6 +487,7 @@ class VulkanDevice final : public Device {
     buffer(kPixelConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, call.ps_constants, call.constants_size);
     for (uint32_t i = 0; i < call.vertex_buffers; ++i) {
       buffer(kVertexBufferBinding + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, call.vertices[i].offset, (call.vertices[i].size + 3) & ~size_t(3));
+      if (call.vertices[i].kept) buffers[buffer_count - 1].buffer = kept_.buffer;
     }
     for (uint32_t i = 0; i < kTextureSlots; ++i) {
       const auto& slot = call.textures[i];
@@ -480,9 +510,13 @@ class VulkanDevice final : public Device {
     pipeline_ = pipeline;
     vkCmdBindDescriptorSets(frame.main, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
     SetViewport(call.x, call.y, call.width, call.height, call.min_depth, call.max_depth, target_->width, target_->height);
-    vkCmdSetStencilReference(frame.main, VK_STENCIL_FACE_FRONT_AND_BACK, call.stencil_ref);
-    vkCmdBindIndexBuffer(frame.main, frame.upload.buffer, call.indices, call.wide_indices ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-    vkCmdDrawIndexed(frame.main, call.index_count, 1, 0, 0, 0);
+    if (stencil_ref_ != call.stencil_ref) vkCmdSetStencilReference(frame.main, VK_STENCIL_FACE_FRONT_AND_BACK, call.stencil_ref);
+    stencil_ref_ = call.stencil_ref;
+    // The whole upload buffer is the index buffer; Alloc aligns to 16 bytes, so any offset is an index.
+    const VkIndexType type = call.wide_indices ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+    if (index_type_ != type) vkCmdBindIndexBuffer(frame.main, frame.upload.buffer, 0, type);
+    index_type_ = type;
+    vkCmdDrawIndexed(frame.main, call.index_count, 1, uint32_t(call.indices / (call.wide_indices ? 4 : 2)), 0, 0);
   }
 
   void CopyTarget(RenderTarget& from, Texture& to, const CopyCall& call) override {
@@ -526,6 +560,11 @@ class VulkanDevice final : public Device {
       source.insert(type, location);
       return at + location.size() + 11;
     });
+    // A shader that may discard pixels keeps the GPU from settling depth early, and few draws test alpha.
+    if (!vertex) {
+      replace("if (!alpha_passes(", [&](size_t at) { source.replace(at, 4, "if (alpha_test_ && "); return at + 19; });
+      source.insert(0, "[[vk::constant_id(" + std::to_string(kAlphaTestId) + ")]] const bool alpha_test_ = true;\n");
+    }
     const EShLanguage stage = vertex ? EShLangVertex : EShLangFragment;
     const auto messages = EShMessages(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl);
     glslang::TShader shader(stage);
@@ -579,6 +618,7 @@ class VulkanDevice final : public Device {
     state.ps = static_cast<const VulkanShader*>(in.ps)->module;
     state.strip = in.strip;
     state.samples = in.samples;
+    state.alpha_test = in.alpha_test;
     state.alpha_to_coverage = in.alpha_to_coverage && in.samples > 1;
     const uint32_t cull = in.mode_control & 3;
     state.cull = cull == 1 ? VK_CULL_MODE_FRONT_BIT : cull == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
@@ -664,6 +704,7 @@ class VulkanDevice final : public Device {
     }
     if (acquired) DrawWindow(front, image);
     window_reads_.clear();
+    if (frame.times) vkCmdWriteTimestamp2(frame.main, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, frame.times, 1), frame.timed = true;
     vkEndCommandBuffer(frame.setup);
     vkEndCommandBuffer(frame.main);
     open_ = false;
@@ -707,6 +748,9 @@ class VulkanDevice final : public Device {
     if (device_) vkDeviceWaitIdle(device_);
   }
 
+  bool SplitsAlphaTest() const override { return true; }
+  Stats GetStats() const override { return stats_; }
+
   // For the objects' destructors.
   void Retire(Image& image) { frames_[index_].images.push_back(image); }
   void Destroy(VkShaderModule module) { vkDestroyShaderModule(device_, module, nullptr); }
@@ -726,6 +770,8 @@ class VulkanDevice final : public Device {
     VkCommandBuffer setup = VK_NULL_HANDLE;  // runs before `main`: new textures
     VkCommandBuffer main = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    VkQueryPool times = VK_NULL_HANDLE;  // when the frame's commands began and ended
+    bool timed = false;
     VkSemaphore acquired = VK_NULL_HANDLE;
     Buffer upload;
     size_t used = 0;
@@ -742,7 +788,7 @@ class VulkanDevice final : public Device {
   };
   struct PipelineState {
     VkShaderModule vs = VK_NULL_HANDLE, ps = VK_NULL_HANDLE;
-    bool strip = false, alpha_to_coverage = false;
+    bool strip = false, alpha_to_coverage = false, alpha_test = true;
     uint32_t samples = 1;
     VkCullModeFlags cull = VK_CULL_MODE_NONE;
     VkFrontFace front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -1141,6 +1187,7 @@ class VulkanDevice final : public Device {
     info.pDepthAttachment = &depth;
     info.pStencilAttachment = &stencil;
     vkCmdBeginRendering(commands, &info);
+    ++stats_.passes;
     clear_ = {};
     rendering_ = true;
   }
@@ -1154,6 +1201,10 @@ class VulkanDevice final : public Device {
     rendering_ = false;
     clear_ = {};
     pipeline_ = VK_NULL_HANDLE;
+    viewport_ = {};
+    scissor_ = {};
+    stencil_ref_ = kNotSet;
+    index_type_ = VK_INDEX_TYPE_MAX_ENUM;
     ++serial_;
   }
 
@@ -1168,8 +1219,10 @@ class VulkanDevice final : public Device {
   void SetViewport(float x, float y, float width, float height, float min_depth, float max_depth, uint32_t bound_w, uint32_t bound_h) {
     const VkViewport viewport{x, y + height, width, -height, min_depth, max_depth};
     const VkRect2D scissor{{0, 0}, {bound_w, bound_h}};
-    vkCmdSetViewport(frames_[index_].main, 0, 1, &viewport);
-    vkCmdSetScissor(frames_[index_].main, 0, 1, &scissor);
+    // Only what changes: on AMD hardware new values cost the GPU time too.
+    if (std::memcmp(&viewport, &viewport_, sizeof(viewport))) vkCmdSetViewport(frames_[index_].main, 0, 1, &viewport);
+    if (std::memcmp(&scissor, &scissor_, sizeof(scissor))) vkCmdSetScissor(frames_[index_].main, 0, 1, &scissor);
+    viewport_ = viewport, scissor_ = scissor;
   }
 
   VkDescriptorSet AllocateSet(Frame& frame) {
@@ -1223,6 +1276,10 @@ class VulkanDevice final : public Device {
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = state.vs;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = state.ps;
     stages[0].pName = stages[1].pName = "main";
+    const VkBool32 alpha_test = state.alpha_test;
+    const VkSpecializationMapEntry entry{kAlphaTestId, 0, sizeof(alpha_test)};
+    const VkSpecializationInfo constants{1, &entry, sizeof(alpha_test), &alpha_test};
+    stages[1].pSpecializationInfo = &constants;
     const VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = state.strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1473,6 +1530,7 @@ class VulkanDevice final : public Device {
     vkCmdBindDescriptorSets(frame.main, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
     SetViewport(0, 0, float(to.width), float(to.height), 0.0f, 1.0f, to.width, to.height);
     vkCmdSetStencilReference(frame.main, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    stencil_ref_ = 0;
     vkCmdDraw(frame.main, 3, 1, 0, 0);
     vkCmdEndRendering(frame.main);
     pipeline_ = VK_NULL_HANDLE;
@@ -1570,13 +1628,22 @@ class VulkanDevice final : public Device {
   uint32_t width_ = 1, height_ = 1;
 
   Frame frames_[kFramesInFlight];
+  Buffer kept_;
+  size_t kept_used_ = 0;
   uint32_t index_ = 0;
   uint64_t serial_ = 0;
   bool open_ = false, lost_ = false, overflow_logged_ = false;
   VulkanTarget* target_ = nullptr;
   bool rendering_ = false;
   ClearCall clear_;  // whole-target clears waiting for the pass to start
+  // What the command buffer has set, so that nothing is set twice.
+  static constexpr uint32_t kNotSet = UINT32_MAX;
   VkPipeline pipeline_ = VK_NULL_HANDLE;
+  VkViewport viewport_{};
+  VkRect2D scissor_{};
+  uint32_t stencil_ref_ = kNotSet;
+  VkIndexType index_type_ = VK_INDEX_TYPE_MAX_ENUM;
+  Stats stats_;
   std::vector<VkBufferImageCopy> regions_;
   std::vector<PendingRead> reads_;
   std::vector<Pixels> window_reads_;

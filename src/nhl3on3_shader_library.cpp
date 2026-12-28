@@ -147,13 +147,15 @@ std::string PipelineLine(const PipelineRecord& r) {
                      r.stencil_masks, r.mode);
 }
 
-std::vector<PipelineRecord> KnownPipelines(const std::vector<uint32_t>& more) {
+std::vector<PipelineRecord> KnownPipelines(const std::vector<uint32_t>& more, bool split_alpha_test) {
   std::vector<uint32_t> n(std::begin(kPipelines), std::end(kPipelines) - 1);
   n.insert(n.end(), more.begin(), more.end());
   std::set<PipelineRecord> out;
   for (size_t i = 0; i + kPipelineNumbers <= n.size(); i += kPipelineNumbers) {
     const uint32_t* p = &n[i];
-    out.insert({uint64_t(p[0]) << 32 | p[1], uint64_t(p[2]) << 32 | p[3], p[4], p[5], p[6], p[7], p[8]});
+    PipelineRecord record{uint64_t(p[0]) << 32 | p[1], uint64_t(p[2]) << 32 | p[3], p[4], p[5], p[6], p[7], p[8] & ~0x80u};
+    out.insert(record);
+    if (split_alpha_test) record.mode |= 0x80, out.insert(record);
   }
   return {out.begin(), out.end()};
 }

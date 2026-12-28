@@ -1693,16 +1693,22 @@ REX_HOOK_RAW(__imp__NetDll_recvfrom) {
   ctx.r3.u64 = uint32_t(n);
 }
 
-// (caller, socket, sockaddr* name, int* namelen). The runtime only stubs this.
-// CommUDP reads each open socket's bound port to share one socket between all
-// peers on the game port; without it a second peer gets a socket of its own
-// whose bind fails, and that connection never comes up.
+// (caller, socket, sockaddr* name, int* namelen). CommUDP reads each open
+// socket's bound port to share one socket between all peers on the game port;
+// without it a second peer gets a socket of its own whose bind fails, and that
+// connection never comes up. The 0.14 SDK implements getsockname itself; the
+// native path is only needed to report a tunnel virtual port.
 REX_HOOK_RAW(__imp__NetDll_getsockname) {
+  NHL3ON3_ORIGINAL(__imp__NetDll_getsockname);
   const uint32_t socket = ctx.r4.u32, name = ctx.r5.u32, namelen = ctx.r6.u32;
   NativeSocket native;
   sockaddr_in local{};
   NativeSockLen len = sizeof(local);
-  if (!name || !namelen || LoadBE32(base + namelen) < 16 || !NativeHandle(socket, native) ||
+  if (!NativeHandle(socket, native)) {
+    original(ctx, base);
+    return;
+  }
+  if (!name || !namelen || LoadBE32(base + namelen) < 16 ||
       ::getsockname(native, reinterpret_cast<sockaddr*>(&local), &len) != 0) {
     t_forced_error = 10022;  // WSAEINVAL
     ctx.r3.u64 = 0xFFFFFFFF;
@@ -1911,7 +1917,10 @@ NHL3ON3_SOCKET_TRACE(ioctlsocket)
 // Winsock fd_sets are a count plus a handle array and ignore nfds; passing
 // them through to POSIX select checks the wrong descriptors (nfds is 1), so a
 // connecting socket never reports writable. Poll the native handles instead.
+// The 0.14 SDK already waits on the host sockets behind those guest handles,
+// so fall back to it when the native descriptor is out of reach.
 REX_HOOK_RAW(__imp__NetDll_select) {
+  NHL3ON3_ORIGINAL(__imp__NetDll_select);
   constexpr uint32_t kMaxSet = 64;
   const uint32_t sets[3] = {ctx.r5.u32, ctx.r6.u32, ctx.r7.u32};
   const uint32_t timeout = ctx.r8.u32;
@@ -1924,8 +1933,7 @@ REX_HOOK_RAW(__imp__NetDll_select) {
       const uint32_t socket = LoadBE32(base + sets[s] + 4 + i * 4);
       NativeSocket native;
       if (!NativeHandle(socket, native)) {
-        t_forced_error = 10038;  // WSAENOTSOCK
-        ctx.r3.u64 = 0xFFFFFFFF;
+        original(ctx, base);
         return;
       }
       const short events = s == 0 ? POLLIN : s == 1 ? POLLOUT : POLLPRI;

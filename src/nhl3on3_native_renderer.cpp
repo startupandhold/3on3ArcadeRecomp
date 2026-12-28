@@ -236,6 +236,8 @@ inline std::atomic<int64_t> frame_ticks[kStages];   // of the current frame, for
 inline std::atomic<uint32_t> frame_calls[kStages];
 inline std::atomic<uint64_t> hashed_bytes, vertex_bytes;
 inline uint64_t draws = 0;
+inline double gpu_ms = 0.0;  // summed over the frames of a report
+inline uint32_t passes = 0, late_copies = 0;
 
 inline bool Enabled() {
   static const bool on = std::getenv("NHL3_PERF") != nullptr;
@@ -321,6 +323,8 @@ inline void EndFrame(uint64_t frame) {
                                  at(times.size() / 2), at(times.size() * 95 / 100), at(times.size() - 1), draws / frames);
   times.clear();
   for (int s = 0; s < kStages; ++s) line += std::format(" {} {:.2f}", kNames[s], double(ticks[s].exchange(0)) * ms);
+  line += std::format(" | gpu {:.2f} ms, {} passes, {} late copies", gpu_ms / frames, passes / frames, late_copies / frames);
+  gpu_ms = 0.0, passes = late_copies = 0;
   line += std::format(" | hashed {:.1f} MB, vertices {:.1f} MB", double(hashed_bytes.exchange(0)) / frames / 1048576,
                       double(vertex_bytes.exchange(0)) / frames / 1048576);
   REXLOG_INFO("{}", line);
@@ -543,6 +547,7 @@ class Renderer {
     desc.window = window;
     std::tie(desc.width, desc.height) = WindowSize();
     // NHL3_GPU_DEBUG=1 turns on the API's validation; its messages are logged.
+    desc.timing = perf::Enabled();
     desc.debug = Env("NHL3_GPU_DEBUG") || Env("NHL3_D3D_DEBUG");
     // NHL3_GPU_API overrides the setting.
     const std::string api = Env("NHL3_GPU_API") ? Env("NHL3_GPU_API") : GetConfig().native_renderer_api.Get();
@@ -1159,6 +1164,67 @@ class Renderer {
     return up.offset;
   }
 
+  // Most of a match's vertices never change. Bytes that were the same in kSteady checks go to memory that
+  // lasts and are not copied again; they are watched like textures (see Unchanged). Bytes that did change
+  // are copied in every frame, and get another chance after a while: the game may have loaded something else.
+  struct KeptVertices {
+    size_t offset = SIZE_MAX;  // in the lasting memory
+    uint64_t hash = 0, probe = 0, hashed_serial = 0;
+    uint32_t steady = 0;
+    uint64_t copy_until = 0;  // the frame of the next chance
+  };
+  struct VertexPlace {
+    size_t offset = SIZE_MAX;  // SIZE_MAX: no room
+    bool kept = false;
+  };
+  VertexPlace PlaceVertices(const uint8_t* source, uint64_t key, size_t size) {
+    static const bool never = Env("NHL3_NO_KEEP") != nullptr;  // to compare
+    if (never) return {UploadGuestBytes(source, key, size), false};
+    if (auto found = placed_.find(key); found != placed_.end()) return found->second;
+    const VertexPlace place = [&]() -> VertexPlace {
+      KeptVertices& v = kept_[key];
+      if (frame_serial_ < v.copy_until || release_kept_at_) return {UploadGuestBytes(source, key, size), false};
+      {
+        perf::Scope scope(perf::kVertices);
+        constexpr size_t kSmall = 2048;  // cheap enough to check in full
+        const uint64_t probe = size <= kSmall ? 0 : Probe(source, size);
+        const bool passed = size > kSmall && v.offset != SIZE_MAX && v.probe == probe && frame_serial_ - v.hashed_serial < kFullEvery &&
+                            (frame_serial_ + (key >> 28)) % kFullEvery != 0;
+        static const bool verify = Env("NHL3_VERIFY") != nullptr;
+        if (passed && !verify) return {v.offset, true};
+        const uint64_t hash = FastHash(source, size);
+        if (passed) {
+          ++kept_checks_;
+          if (hash != v.hash && ++kept_misses_ <= 40) REXLOG_INFO("[native] verify: the probe missed a change of {} vertex bytes", size);
+          if (kept_checks_ % 20000 == 0) REXLOG_INFO("[native] verify: {} vertex probes, {} missed a change", kept_checks_, kept_misses_);
+        }
+        if (v.hashed_serial && hash != v.hash) {
+          v = {};
+          v.copy_until = frame_serial_ + 1200;
+        } else {
+          v.hash = hash, v.probe = probe, v.hashed_serial = frame_serial_;
+          if (v.offset != SIZE_MAX) return {v.offset, true};
+          if (++v.steady >= kSteady) {
+            if (const Upload up = gpu_->Keep((size + 3) & ~size_t(3)); up.cpu) {
+              std::memcpy(up.cpu, source, size);
+              v.offset = up.offset;
+              return {v.offset, true};
+            }
+            // Full, mostly of what earlier scenes used: start over once no frame in flight reads it.
+            release_kept_at_ = frame_serial_ + gpu::kFramesInFlight + 1;
+          }
+        }
+      }
+      return {UploadGuestBytes(source, key, size), false};
+    }();
+    placed_.emplace(key, place);
+    return place;
+  }
+  std::unordered_map<uint64_t, KeptVertices> kept_;
+  std::unordered_map<uint64_t, VertexPlace> placed_;  // in this frame
+  uint64_t release_kept_at_ = 0;  // nothing is kept until this frame, then all is given back; 0: no
+  uint64_t kept_checks_ = 0, kept_misses_ = 0;
+
   // Offscreen render targets -------------------------------------------------
   // The guest renders into EDRAM and resolves to textures. EDRAM is not
   // emulated: a draw's target is a host texture keyed by the EDRAM base of
@@ -1324,6 +1390,7 @@ class Renderer {
     ++rt->changes;
   }
 
+  struct GuestTexture;
   struct CachedTexture {
     std::shared_ptr<gpu::Texture> resource;
     gpu::Format format = gpu::Format::kUnknown;
@@ -1340,6 +1407,11 @@ class Renderer {
       uint32_t out, in;
     };
     std::vector<Block> blocks;  // small tiled textures: where each block goes
+    std::unique_ptr<const GuestTexture> guest;  // where it is in guest memory; follows from its key
+    uint64_t probe = 0;         // Probe of the memory when `hash` was made
+    uint64_t hashed_serial = 0;  // the frame `hash` was last compared with every byte
+    uint32_t steady = 0;        // full comparisons in a row that found no change
+    bool changes = false;       // it changed after it was first uploaded: a glyph cache, a movie
     uint64_t sig_serial = 0;  // the frame `sig_matches` was last checked in
     bool sig_matches = false;
     bool usable = false;
@@ -1469,7 +1541,7 @@ class Renderer {
       }
       out.sig_serial = 0;
       const uint32_t draws = rt->draws;
-      auto sign = [&] { out.guest_sig = GuestSig(base + 0x100000000ull + (dest & 0x1FFFFFFF), size_t(rt->width) * rt->height * 4); };
+      auto sign = [&] { out.guest_sig = OverwriteProbe(base + 0x100000000ull + (dest & 0x1FFFFFFF), size_t(rt->width) * rt->height * 4); };
       // Which samples: one of them, the first or last two, or all four. A depth is never averaged.
       const uint32_t select = control >> 4 & 7;
       gpu::CopyCall call;
@@ -1662,7 +1734,7 @@ class Renderer {
     const uint32_t mode_control = rect ? 0 : Be32(d + dev::kSuModeControl);
     gpu::Pipeline* pipeline = GetPipeline(vs, ps, blend, mask, depth_control, mode_control, Be32(d + dev::kStencilRefMask),
                                               native && prepared->strip, rt->samples,
-                                              rt->samples > 1 && (Be32(d + dev::kColorControl) >> 4 & 1));
+                                              rt->samples > 1 && (Be32(d + dev::kColorControl) >> 4 & 1), Be32(d + dev::kColorControl) & 15);
     if (!pipeline) {
       return Drop(7);
     }
@@ -1707,7 +1779,8 @@ class Renderer {
     const bool half_pixel = !(rs_->reg[0x2302] & 1) && !no_half_pixel;       // PA_SU_VTX_CNTL
     uint32_t scaled_slots[2] = {};  // the textures that are copies of enlarged targets, and of square ones
     uint32_t gamma_slots[4] = {};  // for each texture the components of the result stored in gamma
-    std::vector<uint32_t> used_slots;
+    std::vector<uint32_t>& used_slots = used_slots_;  // kept between calls, so it allocates nothing
+    used_slots.clear();
     for (const Program* program : {vs, ps}) {
       for (const auto& t : program->meta.textures) {
         if (t.dimension == 3) {
@@ -1944,6 +2017,7 @@ if (user) {
     // vertex fetch, from the fetch constants or the user memory.
     struct Stream {
       size_t offset = SIZE_MAX;
+      bool kept = false;
       size_t size = 0;
     };
     Stream streams[kVertexBuffers];
@@ -1989,8 +2063,9 @@ if (user) {
                       fetch_index, d0, d1, Be32(bytes), Be32(bytes + 4), Be32(bytes + 8),
                       Be32(bytes + 12), Be32(bytes + 16), Be32(bytes + 20));
         }
-        streams[k].offset = UploadGuestBytes(
-            base + 0x100000000ull + (address & 0x1FFFFFFF), (uint64_t(address) << 24) | size, size);
+        const VertexPlace place =
+            PlaceVertices(base + 0x100000000ull + (address & 0x1FFFFFFF), (uint64_t(address) << 24) | size, size);
+        streams[k].offset = place.offset, streams[k].kept = place.kept;
       }
       if (streams[k].offset == SIZE_MAX) {
         return Drop(9);
@@ -2233,11 +2308,13 @@ if (user) {
     }
     const uint32_t index_count = native ? uint32_t(prepared->native.size()) : uint32_t(indices.size());
     const size_t index_bytes = size_t(index_count) * (native ? 2 : 4);
+    perf::Scope copying_indices(perf::kIndices);
     const Upload index_data = gpu_->Alloc(index_bytes, 4);
     if (vs_constants == SIZE_MAX || ps_constants == SIZE_MAX || !index_data.cpu) {
       return Drop(10);
     }
     std::memcpy(index_data.cpu, native ? static_cast<const void*>(prepared->native.data()) : indices.data(), index_bytes);
+    copying_indices.Stop();
 
     gpu::DrawCall call;
     call.pipeline = pipeline;
@@ -2259,6 +2336,7 @@ if (user) {
     for (uint32_t i = 0; i < call.vertex_buffers; ++i) {
       call.vertices[i].offset = streams[i].offset;
       call.vertices[i].size = streams[i].size;
+      call.vertices[i].kept = streams[i].kept;
     }
     const float sx = float(rt->host_width) / float(rt->width), sy = float(rt->host_height) / float(rt->height);
     call.x = (xo - std::fabs(xs)) * sx;
@@ -2365,6 +2443,8 @@ if (user) {
     scene_drawn_ = false;
     roof_cut_ = RoofClipPlane(roof_);
     UiSqueeze(flat_x_, flat_y_, flat_centre_y_);
+    const gpu::Device::Stats stats = gpu_->GetStats();
+    perf::gpu_ms += stats.gpu_ms, perf::passes += stats.passes, perf::late_copies += stats.late_copies;
     perf::EndFrame(frame_number);
     if (frame_number % 600 == 0) {
       REXLOG_INFO("[native] frame {}: {} quad draws seen, {} drawn this run, {} programs, {} "
@@ -2458,7 +2538,13 @@ if (user) {
       return;
     }
     vertex_copies_.clear();
+    placed_.clear();
     ++frame_serial_;
+    if (release_kept_at_ && frame_serial_ >= release_kept_at_) {
+      kept_.clear();
+      gpu_->ReleaseKept();
+      release_kept_at_ = 0;
+    }
     frame_open_ = true;
   }
 
@@ -2538,11 +2624,34 @@ if (user) {
     return FastHash(parts.data(), parts.size() * 8) ^ size;
   }
 
-  // Sparse signature of guest memory, to notice the CPU writing into a resolve destination.
+  // To notice the CPU writing into a resolve destination, which means it put another texture there: the
+  // start closely, as that may be a small one, then a word from every page.
+  static uint64_t OverwriteProbe(const uint8_t* p, size_t size) {
+    uint64_t h = 0x9E3779B185EBCA87ull ^ size;
+    for (size_t i = 0; i + 8 <= size; i += i < 4096 ? 64 : 4104) {
+      uint64_t v;
+      std::memcpy(&v, p + i, 8);
+      h = std::rotl((h ^ v) * 0xC2B2AE3D27D4EB4Full, 31);
+    }
+    return h;
+  }
+
+  // Sparse signature of guest memory, for the small levels of a texture.
   static uint64_t GuestSig(const uint8_t* p, size_t size) {
     uint64_t h = 1469598103934665603ull ^ size;
     for (size_t i = 0; i + 4 <= size; i += 4 * 61) {
       h = (h ^ Be32(p + i)) * 1099511628211ull;
+    }
+    return h;
+  }
+
+  // A word from about every kilobyte: whether memory was rewritten, at a small part of a hash's cost.
+  static uint64_t Probe(const uint8_t* p, size_t size) {
+    uint64_t h = 0x9E3779B185EBCA87ull ^ size;
+    for (size_t i = 0; i + 8 <= size; i += 1032) {
+      uint64_t v;
+      std::memcpy(&v, p + i, 8);
+      h = std::rotl((h ^ v) * 0xC2B2AE3D27D4EB4Full, 31);
     }
     return h;
   }
@@ -2564,6 +2673,22 @@ if (user) {
     const uint8_t* mips = nullptr;
     size_t base_size = 0, mips_size = 0;
   };
+
+  // A fetch constant decoded, kept with the texture: working it out costs more than most draws' other parts.
+ public:
+  struct GuestTexture {
+    rex::xenos::DataDimension dimension;  // of the fetch constant; not in the key
+    rex::xenos::TextureInfo info;
+    GuestImage image;
+  };
+ private:
+  static const GuestTexture& Describe(CachedTexture& texture, const uint8_t* base, const rex::xenos::TextureFetch& fetch,
+                                      const rex::xenos::TextureInfo& info) {
+    if (!texture.guest || texture.guest->dimension != fetch.dimension) {
+      texture.guest = std::make_unique<const GuestTexture>(GuestTexture{fetch.dimension, info, DescribeTexture(base, fetch, info)});
+    }
+    return *texture.guest;
+  }
 
   static GuestImage DescribeTexture(const uint8_t* base, const rex::xenos::TextureFetch& fetch, const rex::xenos::TextureInfo& info) {
     static const bool no_mips = Env("NHL3_NO_MIPS") != nullptr;  // to compare
@@ -2605,6 +2730,37 @@ if (user) {
     }
     return out;
   }
+
+  // Hashing every texture of a match in every frame is some 30 MB of reads, nearly all of memory that
+  // never changes. A texture that stayed the same for kSteady checks is only probed, and hashed in
+  // full every kFullEvery frames, spread over the frames by address. So a change the probe does not
+  // see is drawn a few frames late, never lost.
+  // True: `texture` holds what is in memory. Otherwise the caller hashes, and reports to NoteHash.
+  static constexpr uint32_t kSteady = 8, kFullEvery = 8;
+  bool Unchanged(CachedTexture& texture, const GuestImage& image) {
+    static const bool always = Env("NHL3_FULL_HASH") != nullptr;  // to compare
+    probe_ = Probe(image.base, image.base ? image.base_size : 0) * 31 + Probe(image.mips, image.mips ? image.mips_size : 0);
+    probe_passed_ = !always && texture.resource && texture.usable && !texture.changes && texture.steady >= kSteady && texture.probe == probe_ &&
+                    frame_serial_ - texture.hashed_serial < kFullEvery &&
+                    (frame_serial_ + (uintptr_t(image.base ? image.base : image.mips) >> 12)) % kFullEvery != 0;
+    // NHL3_VERIFY=1: hash all the same, and count the changes the probe missed.
+    static const bool verify = Env("NHL3_VERIFY") != nullptr;
+    return probe_passed_ && !verify;
+  }
+  void NoteHash(CachedTexture& texture, uint64_t hash) {
+    const bool same = texture.resource && texture.hash == hash;
+    if (probe_passed_) {
+      ++probe_checks_;
+      if (!same && ++probe_misses_ <= 40) REXLOG_INFO("[native] verify: the probe missed a change of a {}x{} texture", texture.width, texture.height);
+      if (probe_checks_ % 20000 == 0) REXLOG_INFO("[native] verify: {} probes, {} missed a change", probe_checks_, probe_misses_);
+    }
+    texture.changes = texture.changes || (texture.resource && !same);  // a small part of these may change: always hash
+    texture.steady = same ? std::min(texture.steady + 1, kSteady) : 0;
+    texture.probe = probe_;
+    texture.hashed_serial = frame_serial_;
+  }
+  uint64_t probe_ = 0, probe_checks_ = 0, probe_misses_ = 0;
+  bool probe_passed_ = false;
 
   // One row of blocks of a level, linear and in host byte order. The tiled layout is the SDK's
   // (texture_conversion.cpp), without a call per block.
@@ -2773,25 +2929,28 @@ if (user) {
     if ((fetch.dword_0 & 3) != 2) {
       return nullptr;  // not a texture fetch constant
     }
-    rex::xenos::TextureInfo info;
-    if (!rex::xenos::TextureInfo::FromFetchConstant(fetch, &info) || (!info.memory.base_address && !info.memory.mip_address) ||
-        info.dimension != rex::xenos::DataDimension::k2DOrStacked || info.is_stacked) {
+    CachedTexture& texture = textures_[TextureKey(fetch, false)];
+    rex::xenos::TextureInfo decoded;
+    const bool known = texture.guest && texture.guest->dimension == fetch.dimension;
+    if (!known && (!rex::xenos::TextureInfo::FromFetchConstant(fetch, &decoded) || (!decoded.memory.base_address && !decoded.memory.mip_address) ||
+                   decoded.dimension != rex::xenos::DataDimension::k2DOrStacked || decoded.is_stacked)) {
       return nullptr;
     }
+    const rex::xenos::TextureInfo& info = known ? texture.guest->info : decoded;
     if (Tracing()) {
       auto rr = resolved_.find(info.memory.base_address & 0x1FFFFFFF);
       const uint8_t* g = base + 0x100000000ull + (info.memory.base_address & 0x1FFFFFFF);
       size_t nz = 0;
       for (size_t i = 0; i < 1280 * 720; i += 97) nz += Be32(g + i * 4) != 0;
       REXLOG_INFO("[native] trace: tex {:08X} resolved {} sig match {} nonzero samples {} fmt {} {}x{}", info.memory.base_address,
-                  rr != resolved_.end(), rr != resolved_.end() && rr->second.guest_sig == GuestSig(g, size_t(rr->second.width) * rr->second.height * 4),
+                  rr != resolved_.end(), rr != resolved_.end() && rr->second.guest_sig == OverwriteProbe(g, size_t(rr->second.width) * rr->second.height * 4),
                   nz, uint32_t(info.format), info.width_minus_1 + 1, info.height_minus_1 + 1);
     }
     if (auto resolved = resolved_.find(info.memory.base_address & 0x1FFFFFFF);
         resolved != resolved_.end() && resolved->second.usable && [&](CachedTexture& t) {
           if (t.sig_serial != frame_serial_) {
             t.sig_serial = frame_serial_;
-            t.sig_matches = t.guest_sig == GuestSig(base + 0x100000000ull + (info.memory.base_address & 0x1FFFFFFF),
+            t.sig_matches = t.guest_sig == OverwriteProbe(base + 0x100000000ull + (info.memory.base_address & 0x1FFFFFFF),
                                                     size_t(t.width) * t.height * 4);
           }
           return t.sig_matches;
@@ -2821,19 +2980,21 @@ if (user) {
       }
       return nullptr;
     }
-    CachedTexture& texture = textures_[TextureKey(fetch, false)];
     // Small textures (bone matrices) are rewritten by the game between draws, so re-check them each time.
     const bool small_texture = (info.width_minus_1 + 1) * (info.height_minus_1 + 1) <= 4096;
     if (texture.checked_serial == frame_serial_ && !small_texture) {
       return texture.usable ? &texture : nullptr;
     }
     texture.checked_serial = frame_serial_;
-    const GuestImage image = DescribeTexture(base, fetch, info);
+    const GuestImage& image = Describe(texture, base, fetch, info).image;
     const rex::xenos::FormatInfo* fi = info.GetFormatInfo();
     const uint32_t bytes_per_block = fi->GetBytesPerBlock();
     const uint32_t width = info.width_minus_1 + 1, height = info.height_minus_1 + 1;
     const uint32_t blocks_w = image.levels[0].width, blocks_h = image.levels[0].height;
     const uint8_t* source = image.levels[0].data;
+    if (!small_texture && Unchanged(texture, image)) {
+      return &texture;
+    }
     // Untile or copy rows, byte-swapping per the texture's endianness.
     std::vector<uint8_t>& linear = linear_scratch_;  // kept between calls, so it allocates nothing
     linear.clear();
@@ -2886,6 +3047,7 @@ if (user) {
     }
     // The small levels are written along with the first, so a coarse check is enough for them.
     if (image.mips_size && image.levels.size() > 1 || !image.base) hash = hash * 31 + GuestSig(image.mips, image.mips_size);
+    if (!small_texture) NoteHash(texture, hash);
     if (texture.resource && texture.hash == hash) {
       return texture.usable ? &texture : nullptr;
     }
@@ -2945,9 +3107,13 @@ if (user) {
       return texture.usable ? &texture : nullptr;
     }
     texture.checked_serial = frame_serial_;
-    const GuestImage image = DescribeTexture(base, fetch, info);
+    const GuestImage& image = Describe(texture, base, fetch, info).image;
+    if (Unchanged(texture, image)) {
+      return &texture;
+    }
     uint64_t hash = SampleHash(image.base, image.base_size);
     if (image.mips_size) hash = hash * 31 + SampleHash(image.mips, image.mips_size);
+    NoteHash(texture, hash);
     if (texture.resource && texture.hash == hash) {
       return texture.usable ? &texture : nullptr;
     }
@@ -3144,7 +3310,7 @@ if (user) {
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
                 precompile_stop_ ? " (stopped)" : "");
 
-    const std::vector<PipelineRecord> records = KnownPipelines(ReadNumbers(CacheFolder() / "pipelines.txt"));
+    const std::vector<PipelineRecord> records = KnownPipelines(ReadNumbers(CacheFolder() / "pipelines.txt"), gpu_->SplitsAlphaTest());
     std::atomic<uint32_t> made{0};
     next = 0;
     const auto pipelines_start = std::chrono::steady_clock::now();
@@ -3192,6 +3358,7 @@ if (user) {
     desc.strip = record.mode >> 3 & 1;
     desc.samples = gpu_->SupportedSamples(1u << (record.mode >> 4 & 3));
     desc.alpha_to_coverage = record.mode >> 6 & 1;
+    desc.alpha_test = !(record.mode >> 7 & 1);
     return gpu_->CreatePipeline(desc);
   }
 
@@ -3516,7 +3683,9 @@ if (user) {
 
   gpu::Pipeline* GetPipeline(const Program* vs, const Program* ps, uint32_t blend,
                                    uint32_t color_mask, uint32_t depth_control,
-                                   uint32_t mode_control, uint32_t stencil_ref_mask, bool strip, uint32_t samples, bool alpha_to_coverage) {
+                                   uint32_t mode_control, uint32_t stencil_ref_mask, bool strip, uint32_t samples, bool alpha_to_coverage, uint32_t alpha_control) {
+    // Bit 3 turns the alpha test on; function 7 always passes.
+    const bool no_alpha_test = gpu_->SplitsAlphaTest() && (!(alpha_control & 8) || (alpha_control & 7) == 7);
     perf::Scope scope(perf::kPipeline);
     const bool stencil = depth_control & 1;
     const bool z_enable = (depth_control & 2) != 0, z_write = (depth_control & 4) != 0;
@@ -3524,13 +3693,13 @@ if (user) {
     const uint32_t cull = mode_control & 3, face = (mode_control >> 2) & 1;
     const std::array<uint64_t, 4> key = {
         reinterpret_cast<uintptr_t>(vs), reinterpret_cast<uintptr_t>(ps), uint64_t(blend) << 32 | color_mask,
-        uint64_t(alpha_to_coverage) << 63 | uint64_t(samples / 2) << 61 | uint64_t(strip) << 60 | uint64_t(z_enable) | uint64_t(z_write) << 1 | uint64_t(z_func) << 2 | uint64_t(cull) << 5 | uint64_t(face) << 7 |
+        uint64_t(no_alpha_test) << 59 | uint64_t(alpha_to_coverage) << 63 | uint64_t(samples / 2) << 61 | uint64_t(strip) << 60 | uint64_t(z_enable) | uint64_t(z_write) << 1 | uint64_t(z_func) << 2 | uint64_t(cull) << 5 | uint64_t(face) << 7 |
             (stencil ? 1ull << 8 | uint64_t(stencil_ref_mask >> 8 & 0xFFFF) << 9 | uint64_t(depth_control >> 7) << 32 : 0)};
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) {
       return it->second.get();
     }
-    PipelineRecord record{vs->id, ps->id, blend, color_mask, depth_control & 0x76, 0, (mode_control & 7) | uint32_t(strip) << 3 | (samples / 2) << 4 | uint32_t(alpha_to_coverage) << 6};
+    PipelineRecord record{vs->id, ps->id, blend, color_mask, depth_control & 0x76, 0, (mode_control & 7) | uint32_t(strip) << 3 | (samples / 2) << 4 | uint32_t(alpha_to_coverage) << 6 | uint32_t(no_alpha_test) << 7};
     if (stencil) record.depth_control = depth_control, record.stencil_masks = stencil_ref_mask & 0x00FFFF00;
     std::unique_ptr<gpu::Pipeline> pipeline;
     {
@@ -3544,19 +3713,23 @@ if (user) {
     return pipelines_.emplace(key, std::move(pipeline)).first->second.get();
   }
 
+  template <class T>
+  struct HashKey {
+    size_t operator()(const T& key) const { return size_t(FastHash(key.data(), sizeof(key))); }
+  };
   rex::NativeWindow window_;
   std::unique_ptr<gpu::Device> gpu_;  // before everything that holds its objects
   bool ready_ = false;
   bool frame_open_ = false;
-  std::map<uint64_t, size_t> vertex_copies_;  // guest vertex data already uploaded this frame
+  std::unordered_map<uint64_t, size_t> vertex_copies_;  // guest vertex data already uploaded this frame
   std::mutex ready_mutex_;  // for the two maps the background threads fill
   std::unordered_map<uint64_t, std::shared_ptr<const ReadyShader>> ready_shaders_;  // by ShaderId
   std::map<PipelineRecord, std::unique_ptr<gpu::Pipeline>> ready_pipelines_;
   std::set<PipelineRecord> new_pipelines_;
   std::map<std::string, Program> programs_;
   std::unordered_map<uint64_t, const Program*> quick_programs_, quick_bound_;  // into programs_
-  std::map<std::array<uint64_t, 4>, std::unique_ptr<gpu::Pipeline>> pipelines_;
-  std::map<std::array<uint32_t, 6>, CachedTexture> textures_;  // cube flag, then fetch constant words
+  std::unordered_map<std::array<uint64_t, 4>, std::unique_ptr<gpu::Pipeline>, HashKey<std::array<uint64_t, 4>>> pipelines_;
+  std::unordered_map<std::array<uint32_t, 6>, CachedTexture, HashKey<std::array<uint32_t, 6>>> textures_;  // cube flag, then fetch constant words
   std::set<uint32_t> unsupported_formats_;
   std::set<uint32_t> unsupported_primitives_;
   std::map<int, uint64_t> drop_counts_;
@@ -3600,6 +3773,7 @@ if (user) {
   float roof_[4] = {};
   uint32_t front_ = 0;  // last full-size resolve destination: the finished frame
   int main_draws_logged_ = 0;
+  std::vector<uint32_t> used_slots_;
   int index_logged_ = 0;
   int scene_draws_logged_ = 0;
   uint64_t synth_serial_ = 0;

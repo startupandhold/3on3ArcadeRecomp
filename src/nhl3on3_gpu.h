@@ -25,6 +25,7 @@ namespace nhl3on3::gpu {
 
 constexpr uint32_t kFramesInFlight = 3;
 constexpr size_t kUploadSize = 32u << 20;  // per frame in flight
+constexpr size_t kKeptSize = 48u << 20;   // for vertices that stay the same
 constexpr uint32_t kTextureSlots = 32;
 constexpr uint32_t kSamplerSlots = 16;
 constexpr uint32_t kVertexBuffers = 4;
@@ -100,6 +101,7 @@ struct PipelineDesc {
   bool strip = false;          // 16-bit triangle strip, 0xFFFF restarts
   uint32_t samples = 1;        // of the target it draws into
   bool alpha_to_coverage = false;
+  bool alpha_test = true;      // false: the draws never use it, so the shader can leave it out
 };
 
 // A sampler from a fetch constant: clamp x, y, z in bits 0-8, mag and min filter in bits 9-10 and
@@ -124,6 +126,7 @@ struct DrawCall {
   std::array<uint32_t, kSamplerSlots> samplers{};
   struct {
     size_t offset = 0, size = 0;
+    bool kept = false;  // in Keep's memory, not the frame's
   } vertices[kVertexBuffers];
   uint32_t vertex_buffers = 0;
   float x = 0, y = 0, width = 0, height = 0, min_depth = 0, max_depth = 1;
@@ -153,6 +156,10 @@ class Device {
   virtual bool BeginFrame() = 0;
   // Memory in this frame's upload buffer, at least 16-byte aligned.
   virtual Upload Alloc(size_t size, size_t align) = 0;
+  // Memory that keeps its contents from frame to frame, for vertices; null when there is no more. ReleaseKept
+  // gives all of it back, which the frames in flight must no longer use.
+  virtual Upload Keep(size_t size) = 0;
+  virtual void ReleaseKept() = 0;
   // Memory for texture data: at most half of the upload buffer, then more buffers.
   virtual Upload AllocTexture(size_t size) = 0;
 
@@ -180,12 +187,22 @@ class Device {
   // Shows `front` letterboxed in the window (null: black) and ends the frame. False: device lost.
   virtual bool Present(const Texture* front, uint32_t window_width, uint32_t window_height, PresentMode mode) = 0;
   virtual void WaitIdle() = 0;
+  // Whether PipelineDesc::alpha_test makes a difference.
+  virtual bool SplitsAlphaTest() const { return false; }
+  // For NHL3_PERF: how long the GPU worked on the last frame that is done (0: not measured), and of the
+  // current frame the render passes begun and the texture copies that had to interrupt one.
+  struct Stats {
+    double gpu_ms = 0.0;
+    uint32_t passes = 0, late_copies = 0;
+  };
+  virtual Stats GetStats() const { return {}; }
 };
 
 struct DeviceDesc {
   rex::NativeWindow window;
   uint32_t width = 1, height = 1;
   bool debug = false;  // the API's validation messages go to the log
+  bool timing = false;  // measure Stats::gpu_ms
 };
 
 // Null when the API is not available; the reason is logged.

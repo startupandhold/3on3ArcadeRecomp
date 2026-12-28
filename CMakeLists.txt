@@ -38,6 +38,7 @@ set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_stfs.cpp
     src/nhl3on3_ui_patch.cpp
     src/nhl3on3_roster.cpp
+    src/nhl3on3_roster_fetch.cpp
     src/nhl3on3_ui.cpp
     src/nhl3on3_guest_log.cpp
     src/nhl3on3_save_trace.cpp
@@ -146,7 +147,7 @@ endif()
 if(WIN32)
     target_compile_definitions(nhl3on3 PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_link_libraries(nhl3on3 PRIVATE ws2_32)
-    target_link_libraries(nhl3on3_common PRIVATE ws2_32 d3d12 dxgi d3dcompiler)
+    target_link_libraries(nhl3on3_common PRIVATE ws2_32 d3d12 dxgi d3dcompiler urlmon)
 endif()
 
 # VR (OpenXR): headers only; openxr_loader.dll is loaded at runtime when vr is on.
