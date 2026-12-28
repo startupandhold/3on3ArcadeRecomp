@@ -8,6 +8,12 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 #include <cstdint>
 #include <vector>
 
@@ -33,6 +39,60 @@ LAUNCHER_VK_FUNCTIONS(LAUNCHER_VK_DECLARE)
 
 constexpr uint32_t kMinImageCount = 2;
 
+#ifdef _WIN32
+// The SDK's SDL3 for Windows is built without Vulkan, so the loader and the
+// surface come from Windows itself.
+constexpr SDL_WindowFlags kVulkanWindow = 0;
+
+struct Win32SurfaceCreateInfo {  // VkWin32SurfaceCreateInfoKHR
+  VkStructureType sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+  const void* pNext = nullptr;
+  VkFlags flags = 0;
+  HINSTANCE hinstance = nullptr;
+  HWND hwnd = nullptr;
+};
+using CreateWin32Surface = VkResult(VKAPI_PTR*)(VkInstance, const Win32SurfaceCreateInfo*,
+                                                const VkAllocationCallbacks*, VkSurfaceKHR*);
+
+PFN_vkGetInstanceProcAddr LoadVulkan() {
+  const HMODULE vulkan = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  return vulkan ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                      GetProcAddress(vulkan, "vkGetInstanceProcAddr"))
+                : nullptr;
+}
+
+const char* const* InstanceExtensions(uint32_t* count) {
+  static const char* const names[] = {"VK_KHR_surface", "VK_KHR_win32_surface"};
+  *count = 2;
+  return names;
+}
+
+bool CreateSurface(SDL_Window* window, PFN_vkGetInstanceProcAddr get, VkInstance instance,
+                   VkSurfaceKHR* surface) {
+  const auto create = reinterpret_cast<CreateWin32Surface>(get(instance, "vkCreateWin32SurfaceKHR"));
+  Win32SurfaceCreateInfo info;
+  info.hinstance = GetModuleHandleW(nullptr);
+  info.hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+      SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+  return create && info.hwnd && create(instance, &info, nullptr, surface) == VK_SUCCESS;
+}
+#else
+constexpr SDL_WindowFlags kVulkanWindow = SDL_WINDOW_VULKAN;
+
+PFN_vkGetInstanceProcAddr LoadVulkan() {
+  return reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+}
+
+const char* const* InstanceExtensions(uint32_t* count) {
+  return SDL_Vulkan_GetInstanceExtensions(count);
+}
+
+bool CreateSurface(SDL_Window* window, PFN_vkGetInstanceProcAddr, VkInstance instance,
+                   VkSurfaceKHR* surface) {
+  return SDL_Vulkan_CreateSurface(window, instance, nullptr, surface);
+}
+#endif
+
 SDL_Window* g_window = nullptr;
 VkInstance g_instance = VK_NULL_HANDLE;
 VkPhysicalDevice g_physical_device = VK_NULL_HANDLE;
@@ -55,15 +115,14 @@ bool Fail(std::string& error, const char* what, VkResult result = VK_SUCCESS) {
 }
 
 bool SetupVulkan(std::string& error) {
-  vkGetInstanceProcAddr =
-      reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+  vkGetInstanceProcAddr = LoadVulkan();
   if (!vkGetInstanceProcAddr) return Fail(error, "Vulkan is not available");
   vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(
       vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
   if (!vkCreateInstance) return Fail(error, "Vulkan is not available");
 
   uint32_t count = 0;
-  const char* const* extensions = SDL_Vulkan_GetInstanceExtensions(&count);
+  const char* const* extensions = InstanceExtensions(&count);
   VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   instance_info.enabledExtensionCount = count;
   instance_info.ppEnabledExtensionNames = extensions;
@@ -117,7 +176,7 @@ bool SetupVulkan(std::string& error) {
 
 bool SetupSwapchain(std::string& error) {
   VkSurfaceKHR surface = VK_NULL_HANDLE;
-  if (!SDL_Vulkan_CreateSurface(g_window, g_instance, nullptr, &surface)) {
+  if (!CreateSurface(g_window, vkGetInstanceProcAddr, g_instance, &surface)) {
     return Fail(error, "Couldn't create a Vulkan surface");
   }
   VkBool32 supported = VK_FALSE;
@@ -189,7 +248,7 @@ void Render(ImDrawData* draw_data) {
 
 bool Open(const char* title, int width, int height, std::string& error) {
   g_window = SDL_CreateWindow(title, width, height,
-                              SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+                              kVulkanWindow | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
   if (!g_window) {
     error = std::string("Couldn't create the window: ") + SDL_GetError();
     return false;

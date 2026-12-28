@@ -172,6 +172,18 @@
         { "label": "On", "set": { "online": "true" } }
       ],
       "defaults": { "online": "false" }
+    },
+    {
+      "id": "online_username",
+      "label": "Username",
+      "group": "Online",
+      "help": "The name other players see. The first online start asks for one. Change it: the next start asks again, before the game opens.",
+      "choices": [
+        { "label": "Keep", "set": { "online_name_prompt": "false" } },
+        { "label": "Change it at the next start", "set": { "online_name_prompt": "true" } }
+      ],
+      "defaults": { "online_name_prompt": "false" },
+      "when": { "online": "true" }
     }
   ],
   "saves": ["{data}/user", "{data}/nhl3on3.toml"],

@@ -34,6 +34,7 @@
 #include "nhl3on3_settings.h"
 #include "nhl3on3_stfs.h"
 #include "nhl3on3_ui_patch.h"
+#include "nhl3on3_username.h"
 
 namespace nhl3on3 {
 
@@ -83,8 +84,14 @@ class Nhl3on3App : public rex::app::TitleApp {
     return rex::Ok();
   }
 
-  rex::Result<void> OnInit() override {
+  // The one hook between the settings being loaded and the window opening.
+  rex::platform::CrashReporterOptions GetCrashOptions() override {
     nhl3on3::SetConfigPath(REX_PATHS().config_file.Get());
+    nhl3on3::ChooseOnlineName();
+    return TitleApp::GetCrashOptions();
+  }
+
+  rex::Result<void> OnInit() override {
     nhl3on3::chat_keyboard::Attach(GetUI());
     nhl3on3::SetUI(&GetUI());
 #ifdef NHL3ON3_HAS_SDK_INTERNALS

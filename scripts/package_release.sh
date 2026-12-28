@@ -81,9 +81,9 @@ if [[ -f $win_build/nhl3on3.exe ]]; then
   name=NHL3on3-$version-windows_64_portable
   dir=$stage_root/$name
   mkdir -p "$dir"
-  require "$win_build/nhl3on3.exe"
+  require "$win_build/nhl3on3.exe" "$win_build/nhl3on3-username.exe"
   require_fresh "$win_build/nhl3on3.exe"
-  cp "$win_build/nhl3on3.exe" "$dir/"
+  cp "$win_build/nhl3on3.exe" "$win_build/nhl3on3-username.exe" "$dir/"
   # 0.14 ships a modular runtime: copy every Release DLL staged next to the game.
   shopt -s nullglob
   win_dlls=("$win_build"/*.dll)
@@ -132,9 +132,9 @@ if [[ -f $linux_build/nhl3on3 ]]; then
   name=NHL3on3-$version-linux_64
   dir=$stage_root/$name
   mkdir -p "$dir"
-  require "$linux_build/nhl3on3" "$linux_build/nhl3on3-launcher"
+  require "$linux_build/nhl3on3" "$linux_build/nhl3on3-launcher" "$linux_build/nhl3on3-username"
   require_fresh "$linux_build/nhl3on3"
-  cp "$linux_build/nhl3on3" "$linux_build/nhl3on3-launcher" "$dir/"
+  cp "$linux_build/nhl3on3" "$linux_build/nhl3on3-launcher" "$linux_build/nhl3on3-username" "$dir/"
   # 0.14 ships a modular runtime: copy every shared library staged next to the game.
   # SDL3's SONAME is libSDL3.so.0, so *.so alone would leave the Linux build unable to start.
   shopt -s nullglob
@@ -145,8 +145,8 @@ if [[ -f $linux_build/nhl3on3 ]]; then
     exit 1
   fi
   cp -a "${libs[@]}" "$dir/"
-  strip --strip-unneeded "$dir/nhl3on3" "$dir/nhl3on3-launcher"
-  chmod 755 "$dir/nhl3on3" "$dir/nhl3on3-launcher"
+  strip --strip-unneeded "$dir/nhl3on3" "$dir/nhl3on3-launcher" "$dir/nhl3on3-username"
+  chmod 755 "$dir/nhl3on3" "$dir/nhl3on3-launcher" "$dir/nhl3on3-username"
   cp release/README-linux.txt "$dir/README.txt"
   cp recomplauncher.json "$dir/recomplauncher.json"
   stage_common "$dir"

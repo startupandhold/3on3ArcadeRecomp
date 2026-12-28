@@ -442,6 +442,17 @@ class LobbyTests(Base):
         self.assertEqual(self.lobby.clients, set())
         self.assertEqual(self.lobby.by_ip, {})
 
+    def test_who_reports_the_real_room(self):
+        # A game told it is in a room shows it without entering, so nobody
+        # there sees it.
+        c = self.client("10.66.0.1")
+        who = lambda: lobby_mod.lobby_fields(self.lobby.who_frame(c)[12:])  # noqa: E731
+        self.assertEqual(who()["RI"], "0")
+        self.lobby.enter_room(c, {"IDENT": str(lobby_mod.ROOM_ID)})
+        self.assertEqual(who()["RI"], str(lobby_mod.ROOM_ID))
+        self.lobby.leave_room(c)
+        self.assertEqual(who()["RI"], "0")
+
     def test_non_host_gsta_not_broadcast(self):
         players = [self.client("10.66.0.%d" % i) for i in (1, 2, 3)]
         Game({}, players, ranked=False)

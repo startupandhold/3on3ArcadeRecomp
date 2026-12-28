@@ -37,6 +37,7 @@ set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_settings.cpp
     src/nhl3on3_stfs.cpp
     src/nhl3on3_ui_patch.cpp
+    src/nhl3on3_username.cpp
     src/nhl3on3_roster.cpp
     src/nhl3on3_roster_fetch.cpp
     src/nhl3on3_ui.cpp
@@ -170,10 +171,34 @@ if(WIN32)
             "${CMAKE_CURRENT_SOURCE_DIR}/launcher/NHL3on3 Launcher.bat"
             $<TARGET_FILE_DIR:nhl3on3>
         VERBATIM)
-else()
-    # The 0.14 Linux SDK ships SDL3 as a shared library, not SDL3-static.
-    find_package(SDL3 CONFIG REQUIRED)
-    set(NHL3ON3_IMGUI "${CMAKE_CURRENT_SOURCE_DIR}/launcher/thirdparty/imgui")
+endif()
+
+# The window that asks for the online username, on every system: SDL3 (a shared
+# library in the 0.14 SDK, staged beside the game) + Dear ImGui.
+find_package(SDL3 CONFIG REQUIRED)
+set(NHL3ON3_IMGUI "${CMAKE_CURRENT_SOURCE_DIR}/launcher/thirdparty/imgui")
+add_executable(nhl3on3-username
+    launcher/nhl3on3_username.cpp
+    launcher/nhl3on3_launcher_window.cpp
+    ${NHL3ON3_IMGUI}/imgui.cpp
+    ${NHL3ON3_IMGUI}/imgui_draw.cpp
+    ${NHL3ON3_IMGUI}/imgui_tables.cpp
+    ${NHL3ON3_IMGUI}/imgui_widgets.cpp
+    ${NHL3ON3_IMGUI}/backends/imgui_impl_sdl3.cpp
+    ${NHL3ON3_IMGUI}/backends/imgui_impl_vulkan.cpp)
+target_include_directories(nhl3on3-username BEFORE PRIVATE
+    ${NHL3ON3_IMGUI} ${NHL3ON3_IMGUI}/backends
+    "${CMAKE_CURRENT_SOURCE_DIR}/launcher/thirdparty/vulkan-headers")
+target_compile_definitions(nhl3on3-username PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
+target_link_libraries(nhl3on3-username PRIVATE SDL3::SDL3)
+set_target_properties(nhl3on3-username PROPERTIES
+    WIN32_EXECUTABLE ON
+    BUILD_RPATH "$ORIGIN"
+    INSTALL_RPATH "$ORIGIN"
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:nhl3on3>)
+add_dependencies(nhl3on3 nhl3on3-username)
+
+if(NOT WIN32)
     add_executable(nhl3on3-launcher
         launcher/nhl3on3_launcher.cpp
         launcher/nhl3on3_launcher_window.cpp

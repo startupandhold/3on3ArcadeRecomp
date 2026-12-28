@@ -46,6 +46,9 @@
 #include <unistd.h>
 #endif
 
+#include <rex/kernel/object/event_object.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/title_runtime.h>
 #include <rex/kernel/xboxkrnl.h>
 #include <rex/logging/log_category.h>
 #include <rex/ppc/hook.h>
@@ -272,6 +275,7 @@ Tunnel g_tunnel;
 void WakeTunnelReceivers(uint16_t port);
 bool IsDatagram(uint32_t socket);
 bool NativeHandle(uint32_t socket, TunnelSocket& out);
+bool BindDatagram(uint32_t socket, uint32_t ip, uint16_t port);
 
 uint16_t NativeLocalPort(TunnelSocket native) {
   sockaddr_in local{};
@@ -746,9 +750,15 @@ uint32_t XnAddrToIp(const XnAddr& xna) {
   return online ? online : LoadBE32(xna.ina);
 }
 
+// Sets a guest event from any thread. NtSetEvent aborts on one that isn't a
+// guest thread, such as the tunnel's and the receive watcher.
 void SignalEvent(uint32_t handle) {
-  if (handle) {
-    rex::kernel::xboxkrnl::NtSetEvent(handle, nullptr);
+  auto* title = handle ? rex::kernel::GetProcessRuntime() : nullptr;
+  if (!title) {
+    return;
+  }
+  if (auto event = title->GetObjectTable().Get<rex::kernel::IGuestEvent>(handle)) {
+    event->Set();
   }
 }
 
@@ -1099,10 +1109,15 @@ REX_HOOK_RAW(__imp__NetDll_bind) {
   if (Online() && sa) {
     LogSockaddr("bind", socket, sa);
   }
-  uint8_t saved[6];
-  if (tunneled) {
-    std::memcpy(saved, sa + 2, 6);
-    std::memset(sa + 2, 0, 6);
+  if (sa && Online() && IsDatagram(socket)) {
+    const uint16_t requested = uint16_t((sa[2] << 8) | sa[3]);
+    const uint32_t ip = tunneled ? 0 : pin ? State().local_ip : LoadBE32(sa + 4);
+    ctx.r3.u64 = BindDatagram(socket, ip, tunneled ? 0 : requested) ? 0 : 0xFFFFFFFF;
+    TunnelSocket native;
+    if (tunneled && ctx.r3.u32 == 0 && NativeHandle(socket, native)) {
+      SetVirtualPort(socket, requested ? requested : NativeLocalPort(native));
+    }
+    return;
   }
   if (pin) {
     StoreBE32(sa + 4, State().local_ip);
@@ -1110,14 +1125,6 @@ REX_HOOK_RAW(__imp__NetDll_bind) {
   original(ctx, base);
   if (pin) {
     StoreBE32(sa + 4, 0);
-  }
-  if (tunneled) {
-    std::memcpy(sa + 2, saved, 6);
-    TunnelSocket native;
-    if (ctx.r3.u32 == 0 && NativeHandle(socket, native)) {
-      const uint16_t requested = uint16_t((saved[0] << 8) | saved[1]);
-      SetVirtualPort(socket, requested ? requested : NativeLocalPort(native));
-    }
   }
 }
 
@@ -1351,10 +1358,11 @@ NHL3ON3_SOCKET_TRACE_WITH(send, NoteLobbySend(base, ctx.r5.u32, ctx.r6.u32), (vo
 std::string Nhl3on3GuestBacktrace(const PPCContext& ctx, const uint8_t* base);
 
 //----------------------------------------------------------------------------
-// Datagram sockets. The runtime's UDP path cannot carry peer traffic: sendto
-// byte-swaps the destination twice and WSARecvFrom is a stub that fails
-// without an error code. Online, datagram sockets bypass it and use their
-// native handles directly.
+// Datagram sockets. All traffic between players uses them, through the tunnel
+// or directly. The SDK keeps the native socket behind a guest handle private,
+// so online each guest datagram socket gets a native one of its own here, and
+// every call that moves data uses that one; the SDK's only reserves the handle.
+// Without this the lobby (TCP) works but no player ever hears from another.
 //----------------------------------------------------------------------------
 
 namespace {
@@ -1387,7 +1395,7 @@ struct PendingRecv {
 
 std::mutex g_dgram_mutex;
 std::condition_variable g_dgram_cv;
-std::unordered_set<uint32_t> g_dgram_sockets;
+std::unordered_map<uint32_t, NativeSocket> g_dgram_sockets;  // by guest socket
 std::unordered_map<uint32_t, PendingRecv> g_pending_recvs;  // by guest OVERLAPPED
 
 // Logs the first datagram and then every power-of-two count per socket and
@@ -1442,13 +1450,53 @@ bool IsDatagram(uint32_t socket) {
   return g_dgram_sockets.count(socket) != 0;
 }
 
+// The native socket of a guest datagram socket; false for any other socket.
 bool NativeHandle(uint32_t socket, NativeSocket& out) {
-  // The 0.14 SDK keeps its socket objects private, so the native socket behind
-  // a guest handle is out of reach. Callers fall back to the SDK's own handling
-  // (datagram relay, tunnel and error repair are inactive until that changes).
-  (void)socket;
-  (void)out;
-  return false;
+  std::lock_guard lock(g_dgram_mutex);
+  const auto it = g_dgram_sockets.find(socket);
+  if (it == g_dgram_sockets.end()) {
+    return false;
+  }
+  out = it->second;
+  return true;
+}
+
+void CloseNative(NativeSocket native) {
+#ifdef _WIN32
+  closesocket(native);
+#else
+  close(native);
+#endif
+}
+
+// Gives a new guest datagram socket its native one; false if none could be made.
+bool OpenDatagram(uint32_t socket) {
+  const NativeSocket native = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (native == kNoTunnelSocket) {
+    return false;
+  }
+#ifdef _WIN32
+  u_long nonblocking = 1;
+  ioctlsocket(native, FIONBIO, &nonblocking);
+  // Otherwise an ICMP port-unreachable fails the next recvfrom.
+  constexpr DWORD kSioUdpConnReset = _WSAIOW(IOC_VENDOR, 12);
+  BOOL report = FALSE;
+  DWORD returned = 0;
+  WSAIoctl(native, kSioUdpConnReset, &report, sizeof(report), nullptr, 0, &returned, nullptr,
+           nullptr);
+#else
+  ::fcntl(native, F_SETFL, ::fcntl(native, F_GETFL, 0) | O_NONBLOCK);
+#endif
+  const int broadcast = 1;
+  ::setsockopt(native, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcast),
+               sizeof(broadcast));
+  std::lock_guard lock(g_dgram_mutex);
+  auto [it, inserted] = g_dgram_sockets.try_emplace(socket, native);
+  if (!inserted) {
+    CloseNative(it->second);
+    it->second = native;
+  }
+  return true;
 }
 
 // The runtime's stream recv/send can fail without setting a socket error, so
@@ -1489,6 +1537,24 @@ uint32_t NativeError() {
   }
   return errno == ECONNREFUSED ? kWsaEConnReset : 10000 + uint32_t(errno);
 #endif
+}
+
+bool BindDatagram(uint32_t socket, uint32_t ip, uint16_t port) {
+  NativeSocket native;
+  if (!NativeHandle(socket, native)) {
+    t_forced_error = 10038;  // WSAENOTSOCK
+    return false;
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(ip);
+  if (::bind(native, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    t_forced_error = NativeError();
+    REXLOG_WARN("[net] could not bind UDP {}:{} (error {})", FormatIp(ip), port, t_forced_error);
+    return false;
+  }
+  return true;
 }
 
 bool Readable(NativeSocket native) {
@@ -1797,6 +1863,7 @@ REX_HOOK_RAW(__imp__NetDll_WSARecvFrom) {
       StoreBE32(base + flags, 0);
     }
     if (overlapped) {
+      StoreBE32(base + overlapped, 0);  // the status a later WSAGetOverlappedResult reads
       StoreBE32(base + overlapped + 4, uint32_t(n));
     }
     SignalEvent(event);
@@ -1853,6 +1920,7 @@ REX_HOOK_RAW(__imp__NetDll_WSAGetOverlappedResult) {
     if (flags) {
       StoreBE32(base + flags, 0);
     }
+    StoreBE32(base + overlapped, 0);
     StoreBE32(base + overlapped + 4, uint32_t(n));
     ctx.r3.u64 = 1;
     return;
@@ -1898,7 +1966,10 @@ REX_HOOK_RAW(__imp__NetDll_closesocket) {
   const uint32_t socket = ctx.r4.u32;
   {
     std::lock_guard lock(g_dgram_mutex);
-    g_dgram_sockets.erase(socket);
+    if (const auto it = g_dgram_sockets.find(socket); it != g_dgram_sockets.end()) {
+      CloseNative(it->second);
+      g_dgram_sockets.erase(it);
+    }
     for (auto it = g_pending_recvs.begin(); it != g_pending_recvs.end();) {
       it = it->second.socket == socket ? g_pending_recvs.erase(it) : std::next(it);
     }
@@ -2055,22 +2126,10 @@ REX_HOOK_RAW(__imp__NetDll_socket) {
   }
   const uint32_t socket = ctx.r3.u32;
   REXLOG_INFO("[net] socket(af {}, type {}, proto {}) = {:X}", af, type, proto, socket);
-  NativeSocket native;
-  if (type != 2 || socket == 0xFFFFFFFF || !NativeHandle(socket, native)) {
-    return;
+  if (type == 2 && socket != 0xFFFFFFFF && !OpenDatagram(socket)) {
+    REXLOG_ERROR("[net] no native UDP socket for {:X} (error {}); other players cannot be reached",
+                 socket, NativeError());
   }
-  {
-    std::lock_guard lock(g_dgram_mutex);
-    g_dgram_sockets.insert(socket);
-  }
-#ifdef _WIN32
-  // Otherwise an ICMP port-unreachable fails the next recvfrom.
-  constexpr DWORD kSioUdpConnReset = _WSAIOW(IOC_VENDOR, 12);
-  BOOL report = FALSE;
-  DWORD returned = 0;
-  WSAIoctl(native, kSioUdpConnReset, &report, sizeof(report), nullptr, 0, &returned, nullptr,
-           nullptr);
-#endif
 }
 
 //----------------------------------------------------------------------------

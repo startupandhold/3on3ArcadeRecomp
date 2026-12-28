@@ -753,8 +753,11 @@ class Lobby:
             # The client's own MADDR ($xuid^xnaddr); the lobby takes the
             # persona's XUID from it, and session setup fails while it is zero.
             "MA": client.maddr,
-            "C": "4000,,7,1,1,,1,1,5553", "RI": ROOM_ID, "RT": len(self.room_members()),
-            "RG": 0, "RGC": 0, "RM": ROOM_NAME, "RF": "CK",
+            "C": "4000,,7,1,1,,1,1,5553",
+            # The room the persona is really in. A game told it is in one shows
+            # it without entering (move), and then nobody there sees anybody.
+            "RI": client.room, "RT": len(self.room_members()) if client.room else 0,
+            "RG": 0, "RGC": 0, "RM": ROOM_NAME if client.room else "", "RF": "CK",
         })
 
     # -- the lobby room ---------------------------------------------------

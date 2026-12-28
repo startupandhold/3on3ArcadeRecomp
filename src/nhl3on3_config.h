@@ -5,6 +5,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -131,9 +132,13 @@ class Config : public rex::SettingOwner {
         "Online XUID as 16 hex digits (empty = derived from the advertised IP)",
                kRequiresRestart);
   REX_SETTING(std::string, online_gamertag, "",
-        "Gamertag shown online, up to 15 characters (empty = profile name); "
+        "Gamertag shown online, up to 15 characters (empty = a random one is "
+        "made and saved when online is on); "
         "each local instance needs its own",
                kRequiresRestart);
+  REX_SETTING(bool, online_name_prompt, false,
+        "Ask for the online gamertag when the game starts, then turn this off "
+        "again (for launchers that have no text fields)");
   REX_SETTING(i32, online_local_users, 1,
         "Local players signed in to LIVE (1-4), one per controller; extra "
         "players get their own XUID and a guest-style gamertag such as 'Name(1)'",
@@ -248,6 +253,13 @@ class Config : public rex::SettingOwner {
 };
 
 Config& GetConfig();
+
+// Names of settings at the top of nhl3on3.toml, as the launchers write them, and
+// the scoped name of each.
+struct FlatName {
+  std::string flat, scoped;
+};
+const std::vector<FlatName>& FlatNames();
 
 // Registers the settings and the flat names earlier releases wrote.
 void RegisterConfig(rex::SettingsRegistry& registry);

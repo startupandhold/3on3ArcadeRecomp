@@ -12,15 +12,21 @@
 
 #include "nhl3on3_settings.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/hook.h>
@@ -88,14 +94,124 @@ void LoadOnce() {
   }
 }
 
-// Writes the settings the player changed, game_settings included, to the config
-// file. Caller holds g_mutex.
-void WriteConfig() {
+std::string_view Trimmed(std::string_view s) {
+  const size_t a = s.find_first_not_of(" \t\r");
+  return a == std::string_view::npos ? std::string_view{} : s.substr(a, s.find_last_not_of(" \t\r") - a + 1);
+}
+
+// The key of a "key = value" line, or empty.
+std::string_view LineKey(std::string_view line) {
+  line = Trimmed(line);
+  const size_t eq = line.find('=');
+  if (eq == std::string_view::npos || line.front() == '#' || line.front() == '[') {
+    return {};
+  }
+  return Trimmed(line.substr(0, eq));
+}
+
+// Rewrites the config file: drops the scoped entry of every setting that is
+// also at the top (game_settings, which only the game writes, is newest under
+// its scope and moves up instead), then sets `name` at the top, if given.
+// Caller holds g_mutex.
+void RewriteConfig(std::string_view name, std::string_view value) {
   if (g_config_path.empty()) {
     return;
   }
-  if (auto saved = rex::GetSettingsRegistry().Save(g_config_path); !saved) {
-    REXLOG_WARN("[settings] could not write {}", g_config_path.string());
+  std::vector<std::string> top, rest;
+  std::string before;
+  {
+    std::ifstream in(g_config_path, std::ios::binary);
+    if (!in && name.empty()) {
+      return;
+    }
+    before.assign(std::istreambuf_iterator<char>(in), {});
+    std::istringstream lines(before);
+    std::string line;
+    bool scoped = false;
+    while (std::getline(lines, line)) {
+      if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+      }
+      scoped = scoped || Trimmed(line).starts_with('[');
+      (scoped ? rest : top).push_back(line);
+    }
+  }
+  const auto set_top = [&top](std::string_view key, std::string_view text) {
+    const std::string entry = std::string(key) + " = " + std::string(text);
+    for (std::string& line : top) {
+      if (LineKey(line) == key) {
+        line = entry;
+        return;
+      }
+    }
+    while (!top.empty() && Trimmed(top.back()).empty()) {
+      top.pop_back();
+    }
+    top.push_back(entry);
+  };
+  std::set<std::string, std::less<>> at_top;
+  for (const std::string& line : top) {
+    at_top.emplace(LineKey(line));
+  }
+  if (!name.empty()) {
+    at_top.emplace(name);
+  }
+  std::string table;
+  std::string moved;  // game_settings' value under its scope
+  std::vector<std::string> kept;
+  for (const std::string& line : rest) {
+    const std::string_view text = Trimmed(line);
+    if (text.starts_with('[')) {
+      table = text.substr(1, text.find(']') - 1);
+    }
+    const std::string scoped = table + "." + std::string(LineKey(line));
+    if (scoped == "nhl3on3.game_settings") {
+      moved = Trimmed(text.substr(text.find('=') + 1));
+      continue;
+    }
+    const auto& names = nhl3on3::FlatNames();
+    const auto twin = std::find_if(names.begin(), names.end(), [&](const auto& n) { return n.scoped == scoped; });
+    if (twin == names.end() || !at_top.contains(twin->flat)) {
+      kept.push_back(line);
+    }
+  }
+  if (!moved.empty()) {
+    set_top("game_settings", moved);
+  }
+  if (!name.empty()) {
+    set_top(name, value);
+  }
+  std::string after;
+  for (const std::string& line : top) {
+    after += line + "\n";
+  }
+  if (!kept.empty()) {
+    after += (top.empty() || Trimmed(top.back()).empty()) ? "" : "\n";
+    for (const std::string& line : kept) {
+      after += line + "\n";
+    }
+  }
+  std::string plain = before;
+  std::erase(plain, '\r');
+  if (after == plain) {
+    return;
+  }
+  // Written beside it and renamed, so a crash can't leave half a file.
+  std::filesystem::path temp = g_config_path;
+  temp += ".tmp";
+  std::error_code ec;
+  {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    out << after;
+    if (!out.flush()) {
+      ec = std::make_error_code(std::errc::io_error);
+    }
+  }
+  if (!ec) {
+    std::filesystem::rename(temp, g_config_path, ec);
+  }
+  if (ec) {
+    REXLOG_WARN("[settings] could not write {}: {}", g_config_path.string(), ec.message());
   }
 }
 
@@ -109,7 +225,7 @@ void Remember(uint32_t id, int32_t value) {
   it->second = value;
   const std::string text = Format(g_saved);
   (void)nhl3on3::GetConfig().game_settings.Set(rex::SettingLayer::kRuntime, text);
-  WriteConfig();
+  RewriteConfig("game_settings", "\"" + text + "\"");
 }
 
 }  // namespace
@@ -119,6 +235,12 @@ namespace nhl3on3 {
 void SetConfigPath(const std::filesystem::path& path) {
   std::lock_guard lock(g_mutex);
   g_config_path = path;
+  RewriteConfig({}, {});
+}
+
+void SaveSetting(std::string_view name, std::string_view value) {
+  std::lock_guard lock(g_mutex);
+  RewriteConfig(name, value);
 }
 
 void UseDefaultGameSettings(bool use_defaults) {

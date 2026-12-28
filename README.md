@@ -137,7 +137,9 @@ title menu exits.
 ## Online play
 
 Turn on **Online play** on the launcher's Online tab and set a gamertag (up
-to 15 characters). The community server (`nhl3on3-turtle.fly.dev`) is the
+to 15 characters). Without one, the game asks for it at the first online start
+(keyboard, mouse or controller). RecompLauncher has no text fields: set
+**Username** to "Change it at the next start" there to be asked again. The community server (`nhl3on3-turtle.fly.dev`) is the
 default, and **Connect through server** relays game traffic through it, so no
 port forwarding is needed. If a gamertag is already in use, the server adds
 a number to the second one (`turtle` becomes `turtle2`).
@@ -236,7 +238,7 @@ The project builds against ReXGlue SDK 0.14.0-dev (nightly `1067d550`). It start
 
 - **Ultrawide / portrait output and the Top-down camera**: these need the direct renderer (`native_renderer = true`). With the SDK's own renderer the output stays 16:9 and a warning is logged.
 - **VR (OpenXR)**: stubbed off for the same reason.
-- **Online play**: the SDK no longer exposes the native socket behind a guest socket handle. The datagram relay, lockstep tunnel and stale-error repair are inactive, and the gamertag falls back to `User` unless `online_gamertag` is set. Linux login to the community server works; a full match is still untested.
+- **Online play**: works again. The SDK no longer exposes the native socket behind a guest socket handle, so the game link uses UDP sockets of its own. Releases v0.5.0 to v0.5.7 reach the lobby but not the opponent, so both players need a newer one.
 - **Linux build and launcher**: rebuilt against 0.14 for desktop Linux and
   Steam Deck.
 - Config keys in `nhl3on3.toml` still work. The SDK maps old names (`fullscreen`, `vsync`, `window_width`, ...) to their new scoped names and logs a notice.
