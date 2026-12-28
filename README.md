@@ -70,7 +70,8 @@ first time you save settings or play.
    [Getting the game files](#getting-the-game-files). It's unpacked
    automatically the first time you play.
 3. **Start the launcher**: `NHL3on3 Launcher.bat` on Windows, `nhl3on3-launcher`
-   on Linux. Choose your settings and press **Play**.
+   on Linux. Choose your settings and press **Play**. If a newer GitHub
+   release is out, the launcher offers to update the folder.
 
 **RecompLauncher** does the same setup for you: it asks for your copy, checks
 the title ID, unpacks it into `game/`, writes the settings, downloads the

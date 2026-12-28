@@ -177,6 +177,7 @@ else()
     add_executable(nhl3on3-launcher
         launcher/nhl3on3_launcher.cpp
         launcher/nhl3on3_launcher_window.cpp
+        launcher/nhl3on3_updater.cpp
         ${NHL3ON3_IMGUI}/imgui.cpp
         ${NHL3ON3_IMGUI}/imgui_draw.cpp
         ${NHL3ON3_IMGUI}/imgui_tables.cpp
@@ -187,10 +188,11 @@ else()
         ${NHL3ON3_IMGUI} ${NHL3ON3_IMGUI}/backends
         "${CMAKE_CURRENT_SOURCE_DIR}/launcher/thirdparty/vulkan-headers")
     target_compile_definitions(nhl3on3-launcher PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
+    find_package(Threads REQUIRED)
     if(TARGET SDL3::SDL3-static)
-        target_link_libraries(nhl3on3-launcher PRIVATE SDL3::SDL3-static)
+        target_link_libraries(nhl3on3-launcher PRIVATE SDL3::SDL3-static Threads::Threads)
     else()
-        target_link_libraries(nhl3on3-launcher PRIVATE SDL3::SDL3)
+        target_link_libraries(nhl3on3-launcher PRIVATE SDL3::SDL3 Threads::Threads)
         add_custom_command(TARGET nhl3on3-launcher POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 $<TARGET_FILE:SDL3::SDL3>

@@ -13,7 +13,8 @@ are kept in this folder.
 2. Start ./nhl3on3-launcher. Pick your settings (display, graphics, online
    gamertag) and press Play. Play with custom roster is on by default.
    The settings are saved to nhl3on3.toml. You can also run ./nhl3on3
-   directly, which uses the saved settings.
+   directly, which uses the saved settings. If a newer GitHub release is
+   out, the launcher offers to update this folder.
 
 Requirements: x86-64 CPU with AVX2 (Intel Haswell / AMD Ryzen or newer), a
 2023-or-newer distribution (glibc 2.38, GCC 13 libstdc++: Ubuntu 24.04,

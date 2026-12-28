@@ -162,14 +162,83 @@ bool Newer(const std::string& tag, const std::string& current) {
   return false;
 }
 
-std::vector<std::string> Curl(std::vector<std::string> args) {
-  args.insert(args.begin(), {"curl", "-fsSL", "--retry", "2", "-H", kUserAgent});
-  return args;
+// curl writes to stdout and this process writes the file, so a confined curl
+// (snap) never has to open the destination path. wget is the fallback.
+bool HttpGet(const std::string& url, std::string& out, int timeout_sec) {
+  out.clear();
+  const std::string timeout = std::to_string(timeout_sec);
+  if (Run({"curl", "-fsSL", "--retry", "2", "--max-time", timeout, "-H", kUserAgent, url}, &out)) {
+    return true;
+  }
+  out.clear();
+  return Run({"wget", "-q", "-O", "-", "--timeout=" + timeout, "--user-agent=NHL3on3-launcher", url},
+             &out);
+}
+
+bool HttpDownload(const std::string& url, const fs::path& dest) {
+  auto fetch = [&](const std::vector<std::string>& args) {
+    int fds[2] = {-1, -1};
+    if (pipe2(fds, O_CLOEXEC) != 0) return false;
+    std::vector<char*> argv;
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      dup2(fds[1], STDOUT_FILENO);
+      execvp(argv[0], argv.data());
+      _exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) {
+      close(fds[0]);
+      return false;
+    }
+    g_child = pid;
+    std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+    bool write_ok = bool(out);
+    char buffer[1 << 16];
+    while (write_ok) {
+      const ssize_t n = read(fds[0], buffer, sizeof(buffer));
+      if (n > 0) {
+        out.write(buffer, n);
+        write_ok = bool(out);
+      } else if (n == 0 || errno != EINTR) {
+        break;
+      }
+    }
+    close(fds[0]);
+    out.close();
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    g_child = 0;
+    std::error_code ec;
+    return write_ok && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+           fs::is_regular_file(dest, ec) && fs::file_size(dest, ec) > 0;
+  };
+  if (fetch({"curl", "-fsSL", "--retry", "2", "-H", kUserAgent, url})) return true;
+  std::error_code ec;
+  fs::remove(dest, ec);
+  return fetch({"wget", "-q", "-O", "-", "--timeout=180", "--user-agent=NHL3on3-launcher", url});
+}
+
+bool ReplaceFile(const fs::path& from, const fs::path& to) {
+  std::error_code ec;
+  fs::create_directories(to.parent_path(), ec);
+  ec.clear();
+  fs::rename(from, to, ec);
+  if (!ec) return true;
+  ec.clear();
+  fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
+  if (ec) return false;
+  fs::permissions(to, fs::status(from, ec).permissions(), ec);
+  fs::remove(from, ec);
+  return fs::is_regular_file(to);
 }
 
 void Check(std::string version) {
   std::string json;
-  if (!Run(Curl({"--max-time", "15", kLatestUrl}), &json)) {
+  if (!HttpGet(kLatestUrl, json, 15)) {
     Set(State::kCurrent);
     return;
   }
@@ -223,14 +292,14 @@ void Update() {
     std::lock_guard lock(g_mutex);
     g_download = archive;
   }
-  if (!Run(Curl({"-o", archive.string(), archive_url}))) {
+  if (!HttpDownload(archive_url, archive)) {
     if (!g_quit) fail("couldn't download " + FileName(archive_url) + ".");
     return;
   }
   Set(State::kInstalling);
 
   std::string sums, sum, want;
-  if (!Run(Curl({"--max-time", "30", sums_url}), &sums)) {
+  if (!HttpGet(sums_url, sums, 30)) {
     return fail("couldn't download the checksums.");
   }
   std::istringstream lines(sums);
@@ -265,10 +334,16 @@ void Update() {
                         [](const fs::path& p) { return p.filename() != "version.txt"; });
   for (const fs::path& from : paths) {
     const fs::path rel = from.lexically_relative(root), to = dir / rel;
-    fs::create_directories(to.parent_path(), ec);
-    fs::rename(from, to, ec);
-    if (ec) return fail("couldn't replace " + rel.string() + ": " + ec.message());
+    if (!ReplaceFile(from, to)) return fail("couldn't replace " + rel.string() + ".");
   }
+  fs::permissions(dir / "nhl3on3", fs::perms::owner_all | fs::perms::group_read |
+                                       fs::perms::group_exec | fs::perms::others_read |
+                                       fs::perms::others_exec,
+                  ec);
+  fs::permissions(dir / "nhl3on3-launcher",
+                  fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                      fs::perms::others_read | fs::perms::others_exec,
+                  ec);
   fs::remove_all(work, ec);
   Set(State::kRestart);
 }

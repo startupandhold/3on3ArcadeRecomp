@@ -3,6 +3,7 @@
 // binary and starts the game. Lines in the file that the launcher doesn't
 // manage are kept as they are, and settings left at their defaults are
 // omitted from the file. Keep the settings in step with the PowerShell one.
+// It also updates the whole folder from the latest GitHub release.
 
 #include <SDL3/SDL.h>
 #include <sys/wait.h>
@@ -24,6 +25,7 @@
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "nhl3on3_launcher_window.h"
+#include "nhl3on3_updater.h"
 
 namespace fs = std::filesystem;
 
@@ -120,6 +122,8 @@ std::map<std::string, std::string> g_values;  // setting key -> value
 std::string g_args;
 std::string g_roster_status;
 bool g_custom_roster = true;
+bool g_relaunch = false;
+bool g_recomp = false;
 
 std::string Trim(const std::string& s) {
   const size_t a = s.find_first_not_of(" \t\r\n");
@@ -588,6 +592,53 @@ bool Frame(SDL_Window* window) {
   const float column = 185 * scale, width = 240 * scale;
   const float footer = ImGui::GetFrameHeightWithSpacing() * 3 + ImGui::GetStyle().ItemSpacing.y * 4;
   bool keep_open = true;
+  const updater::Status update = updater::Get();
+  const bool updating =
+      update.state == updater::State::kDownloading || update.state == updater::State::kInstalling;
+  if (update.state == updater::State::kRestart) {
+    std::string save_error;
+    Save(save_error);
+    g_relaunch = true;
+    ImGui::End();
+    return false;
+  }
+
+  const char* banner = nullptr;
+  const char* update_button = nullptr;
+  std::string banner_text;
+  if (g_recomp) {
+    banner = "RecompLauncher keeps this up to date.";
+  } else if (update.state == updater::State::kAvailable) {
+    banner_text = update.latest + " is out (you have " + update.version + ").";
+    banner = banner_text.c_str();
+    update_button = "UPDATE";
+  } else if (update.state == updater::State::kDownloading) {
+    banner_text = "Downloading " + update.latest + "...";
+    if (update.progress >= 0) {
+      banner_text += " " + std::to_string(int(update.progress * 100)) + "%";
+    }
+    banner = banner_text.c_str();
+  } else if (update.state == updater::State::kInstalling) {
+    banner_text = "Installing " + update.latest + "...";
+    banner = banner_text.c_str();
+  } else if (update.state == updater::State::kFailed) {
+    banner_text = "Update failed: " + update.message;
+    banner = banner_text.c_str();
+    update_button = "RETRY";
+  }
+  if (banner) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.28f, 0.52f, 1));
+    ImGui::BeginChild("update", ImVec2(0, ImGui::GetFrameHeightWithSpacing() + 8 * scale),
+                      ImGuiChildFlags_None);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(banner);
+    if (update_button) {
+      ImGui::SameLine(ImGui::GetContentRegionMax().x - 80 * scale);
+      if (ImGui::Button(update_button, ImVec2(80 * scale, 0))) updater::Install();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+  }
 
   ImGui::BeginChild("tabs", ImVec2(0, -footer));
   if (ImGui::BeginTabBar("tabs")) {
@@ -648,14 +699,17 @@ bool Frame(SDL_Window* window) {
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NHL 3 on 3 Arcade", error.c_str(), window);
   }
   ImGui::SameLine();
+  ImGui::BeginDisabled(updating);
   if (ImGui::Button("Play", ImVec2(button.x + 10 * scale, 0)) ||
-      ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
+      (!updating && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+                     ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)))) {
     if (Play(error)) {
       keep_open = false;
     } else {
       SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NHL 3 on 3 Arcade", error.c_str(), window);
     }
   }
+  ImGui::EndDisabled();
   ImGui::End();
   return keep_open;
 }
@@ -685,6 +739,8 @@ int main(int, char**) {
   const char* base = SDL_GetBasePath();
   g_dir = base ? fs::path(base) : fs::current_path();
   g_exe = g_dir / "nhl3on3";
+  const char* recomp = std::getenv("RECOMPLAUNCHER");
+  g_recomp = recomp && *recomp;
   const char* data = std::getenv("RECOMPLAUNCHER_DATA");
   const fs::path data_dir = (data && *data) ? fs::path(data) : g_dir;
   std::error_code data_ec;
@@ -713,7 +769,7 @@ int main(int, char**) {
   LoadFont(16);
 
   std::string error;
-  if (!launcher_window::Open("NHL 3 on 3 Arcade", int(490 * scale), int(470 * scale), error)) {
+  if (!launcher_window::Open("NHL 3 on 3 Arcade", int(490 * scale), int(510 * scale), error)) {
     std::fprintf(stderr, "%s\n", error.c_str());
     error = "The launcher couldn't start: " + error +
             "\n\nYou can still edit nhl3on3.toml by hand and run nhl3on3 directly.";
@@ -724,6 +780,7 @@ int main(int, char**) {
     return 1;
   }
   SDL_Window* window = launcher_window::Get();
+  if (!g_recomp) updater::Start(g_dir);
 
   bool running = true;
   while (running) {
@@ -740,8 +797,17 @@ int main(int, char**) {
     launcher_window::EndFrame();
   }
 
+  updater::Shutdown();
   launcher_window::Close();
   ImGui::DestroyContext();
   SDL_Quit();
+  if (g_relaunch) {
+    const fs::path launcher = g_dir / "nhl3on3-launcher";
+    if (chdir(g_dir.c_str()) == 0) {
+      execl(launcher.c_str(), launcher.c_str(), static_cast<char*>(nullptr));
+    }
+    std::fprintf(stderr, "Updated. Start %s again.\n", launcher.c_str());
+    return 1;
+  }
   return 0;
 }
