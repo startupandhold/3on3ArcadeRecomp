@@ -1,7 +1,10 @@
-// Lockstep input relay for 3+ console matches; see nhl3on3_lockstep_relay.h.
+// Lockstep input relay; see nhl3on3_lockstep_relay.h. Carries every 3+ console
+// match, and 2-console ones when the server does the relaying: the game's own
+// link sends each input once and stalls a round trip and more on a lost one.
 //
 // Packets (UDP port kPort, little-endian), header:
-//   u32 magic, u8 kind, u8 slot, u8 slot count, u8 reserved
+//   u32 magic, u8 kind, u8 slot, u8 slot count, u8 epoch (which match of
+//   this lobby game; the server's relay only, 0 otherwise)
 // kInputs (client -> host): u32 frames received, u32 first input number,
 //   u16 n, n x input
 // kFrames (host -> client): u32 inputs received from that client, u32 first
@@ -58,6 +61,7 @@ std::vector<uint32_t> Nhl3on3GamePeers();
 void Nhl3on3ClearGamePeers();
 bool Nhl3on3TunnelActive();
 bool Nhl3on3TunnelFellBack();
+uint32_t Nhl3on3TunnelServerVersion();
 void Nhl3on3TunnelSendRelay(const uint8_t* data, size_t size);
 bool Nhl3on3TunnelReceiveRelay(std::vector<uint8_t>& packet,
                                std::chrono::steady_clock::time_point& arrived);
@@ -162,6 +166,13 @@ struct Relay {
   // Packets go through the dedicated server's tunnel, and the server is the
   // host: every console, slot 0 included, is a client.
   bool tunnel = false;
+  // Two consoles in the game's own 1v1 mode: each sees itself as slot 0 of 2,
+  // and control messages stay on the game's link.
+  bool pair = false;
+  uint8_t epoch = 0;
+  // Pair: each slot's last input without a sync check in it, for the frames
+  // the server filled in (the 1v1 module has no "unchanged" type).
+  std::vector<uint8_t> held[2];
   NativeSocket socket = kNoSocket;
 
   uint32_t inputs_sent = 0;   // local inputs produced
@@ -231,6 +242,7 @@ struct Relay {
 
 std::mutex g_mutex;
 Relay g_relay;
+uint8_t g_epoch = 0;  // matches set up in this lobby game
 
 // relay_timing: per-frame times, indexed by frame number mod kTimingSlots,
 // and sums over the current reporting period.
@@ -440,7 +452,7 @@ void Header(Writer& w, uint8_t kind) {
   w.U8(kind);
   w.U8(uint8_t(g_relay.slot));
   w.U8(uint8_t(g_relay.count));
-  w.U8(0);
+  w.U8(g_relay.epoch);
 }
 
 void SendTo(const sockaddr_in& addr, const std::vector<uint8_t>& packet) {
@@ -1089,9 +1101,9 @@ void Receive() {
     if (rd.U32() != kMagic) {
       continue;
     }
-    const uint8_t kind = rd.U8(), slot = rd.U8(), count = rd.U8();
-    rd.U8();
-    if (count != r.count) {
+    const uint8_t kind = rd.U8(), slot = rd.U8(), count = rd.U8(),
+                  epoch = rd.U8();
+    if (count != r.count || epoch != r.epoch) {
       continue;
     }
     if (r.host && kind == kInputs) {
@@ -1194,6 +1206,32 @@ void EndStall(Clock::time_point now) {
   r.stall_logged = {};
 }
 
+// Pair input: u8 kind, u8 tick (low byte, the same for both in one frame),
+// u8 flags (0x80: a sync check of the game state follows), the pad.
+constexpr size_t kPairTick = 1, kPairFlags = 2;
+constexpr uint8_t kPairCheck = 0x80;
+
+// Replaces a filled-in ("unchanged") input with the slot's last real one, as
+// of this frame. Every console plays the same frames, so all do the same.
+void FillPairInputs(Frame& frame) {
+  Relay& r = g_relay;
+  for (uint32_t s = 0; s < 2; ++s) {
+    Input& in = frame[s];
+    if (in.type != 1) {
+      if (in.data.size() > kPairFlags && !(in.data[kPairFlags] & kPairCheck)) {
+        r.held[s] = in.data;
+      }
+      continue;
+    }
+    in.type = 2;
+    in.data = r.held[s];
+    const Input& other = frame[1 - s];
+    if (other.data.size() > kPairTick && in.data.size() > kPairTick) {
+      in.data[kPairTick] = other.data[kPairTick];
+    }
+  }
+}
+
 bool Enabled() {
   return NHL3_CFG(lockstep_relay) && NHL3_CFG(team_play) >= 3;
 }
@@ -1221,6 +1259,7 @@ void OnMultiSetup(uint32_t dist, uint32_t slot, uint32_t count) {
   r.started = r.host_heard = Clock::now();
   if (Nhl3on3TunnelActive()) {
     r.tunnel = true;
+    r.epoch = Nhl3on3TunnelServerVersion() >= 3 ? ++g_epoch : 0;
     REXLOG_INFO("[relay] dist {:08X}: slot {} of {}, hosted by the server", dist, slot, count);
     return;
   }
@@ -1240,6 +1279,39 @@ void OnMultiSetup(uint32_t dist, uint32_t slot, uint32_t count) {
                 "DIRECT: every console must reach the host on UDP port {} itself",
                 kPort);
   }
+}
+
+void OnPairSetup(uint32_t dist, uint32_t slot) {
+  if (!NHL3_CFG(lockstep_relay) || !Nhl3on3TunnelActive() || Nhl3on3TunnelServerVersion() < 3 ||
+      slot > 1) {
+    return;
+  }
+  std::lock_guard lock(g_mutex);
+  Relay& r = g_relay;
+  if (r.socket != kNoSocket) {
+    CloseSocket(r.socket);
+  }
+  r = Relay{};
+  g_timing = Timing{};
+  r.dist = dist;
+  r.slot = slot;
+  r.count = 2;
+  r.pair = r.tunnel = true;
+  r.epoch = ++g_epoch;
+  r.clients.resize(2);
+  r.started = r.host_heard = Clock::now();
+  REXLOG_INFO("[relay] dist {:08X}: 1v1 as slot {}, hosted by the server (match {})", dist, slot,
+              r.epoch);
+}
+
+void OnLobbyGame() {
+  std::lock_guard lock(g_mutex);
+  g_epoch = 0;
+}
+
+bool CarriesMessages(uint32_t dist) {
+  std::lock_guard lock(g_mutex);
+  return dist && dist == g_relay.dist && !g_relay.pair;
 }
 
 void OnDistDestroyed(uint32_t dist) {
@@ -1281,6 +1353,13 @@ int32_t SendInput(const uint8_t* base, uint32_t dist, uint8_t type, uint32_t dat
   if (data && length) {
     length = std::min(length, kMaxInput);
     in.data.assign(base + data, base + data + length);
+  }
+  // The server played frames without this console while it was held up: their
+  // inputs still count, but only as "unchanged" (the server drops them).
+  while (!r.host && int32_t(r.frames_played - r.inputs_sent) > 0) {
+    ++r.inputs_sent;
+    r.unacked.emplace_back();
+    r.unacked_times.push_back(Clock::now());
   }
   ++r.inputs_sent;
   const auto now = Clock::now();
@@ -1330,19 +1409,23 @@ int32_t QueryFrame(uint8_t* base, uint32_t dist, uint32_t types, uint32_t datas,
     return 0;
   }
   EndStall(now);
-  const Frame& frame = r.frames[r.frames_played - r.frames_base];
+  Frame& frame = r.frames[r.frames_played - r.frames_base];
+  if (r.pair) {
+    FillPairInputs(frame);
+  }
   for (uint32_t s = 0; s < r.count; ++s) {
     const Input& in = frame[s];
+    const uint32_t to = r.pair ? (s == r.slot ? 0 : 1) : s;
     // The game's per-slot buffers hold kMaxInput bytes.
     const uint32_t length =
         in.type == 1 ? 0 : std::min<uint32_t>(uint32_t(in.data.size()), kMaxInput);
     if (types) {
-      base[types + s] = in.type;
+      base[types + to] = in.type;
     }
     if (lengths) {
-      Store32(base + lengths + s * 4, length);
+      Store32(base + lengths + to * 4, length);
     }
-    const uint32_t dest = datas ? Load32(base + datas + s * 4) : 0;
+    const uint32_t dest = datas ? Load32(base + datas + to * 4) : 0;
     if (dest && length) {
       std::memcpy(base + dest, in.data.data(), length);
     }
@@ -1383,7 +1466,7 @@ int32_t SendWait(uint32_t dist, uint32_t rate_ms, uint32_t& frames_ready) {
     REXLOG_INFO("[relay] input rate {} ms", rate_ms);
     r.rate_ms = rate_ms;
   }
-  if (r.inputs_sent - r.frames_played >= (r.host ? kWindow : r.lead)) {
+  if (int32_t(r.inputs_sent - r.frames_played) >= int32_t(r.host ? kWindow : r.lead)) {
     return r.host ? 10 : int32_t(std::max<uint32_t>(r.rate_ms / 4, 1));
   }
   const auto now = Clock::now();

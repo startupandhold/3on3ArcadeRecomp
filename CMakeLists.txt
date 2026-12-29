@@ -34,6 +34,7 @@ rexglue_project(nhl3on3 OUTPUT_DIR generated/default)
 set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_config.cpp
     src/nhl3on3_guest.cpp
+    src/nhl3on3_job_queue.cpp
     src/nhl3on3_settings.cpp
     src/nhl3on3_stfs.cpp
     src/nhl3on3_ui_patch.cpp

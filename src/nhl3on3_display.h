@@ -15,7 +15,7 @@ rex::ScopeGuard ConfigureDisplay();
 // Output aspect when it isn't 16:9 (ultrawide or portrait), else 0.
 float UltrawideAspect();
 
-// How the direct renderer shows frames, from VSync, fps_cap and the display's refresh rate.
+// How the native renderer shows frames, from VSync, fps_cap and the display's refresh rate.
 enum class PresentMode {
   kVsync,    // waits for the display
   kNoWait,   // shows the newest whole frame: the frame rate is above the refresh rate

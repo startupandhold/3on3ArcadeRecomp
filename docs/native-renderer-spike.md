@@ -170,7 +170,7 @@ Milestones (each ends in something visible):
 6. **Features the port lost**: viewport/projection for ultrawide and portrait
    (we own the viewport and camera constants now), resolution scaling, UI at 16:9,
    VR per-eye rendering.
-Fallback throughout: `native_renderer = false` leaves the SDK renderer in charge.
+Fallback throughout: `legacy_renderer = true` (formerly `native_renderer = false`) leaves the SDK renderer in charge.
 
 ## Milestone 1 done: shader translator (2026-12-08)
 

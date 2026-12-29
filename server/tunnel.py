@@ -40,7 +40,7 @@ from collections import deque
 
 log = logging.getLogger("tunnel")
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 TUNNEL_MAGIC = 0x3154484E  # "NHT1"
 K_HELLO, K_WELCOME, K_KEEPALIVE, K_DATA, K_RELAY, K_KEEPALIVE_ACK = 1, 2, 3, 4, 5, 6
 HEADER = struct.Struct("<IB3x")
@@ -68,6 +68,14 @@ INPUT_AHEAD = 16  # 2 x the client's kWindow
 MAX_QUEUE = 256  # unacknowledged messages to one slot
 NO_INPUT = (1, b"")
 SLOT_DEAD = 8.0
+# A frame goes out without a slot's input once another slot's has waited this
+# long for it, so one player's bad connection never freezes the others. The
+# late slot plays "unchanged" for that frame and its own late input is
+# discarded. Only after FILL_FROM frames, while every console is running, and
+# only when every console speaks FILL_VERSION.
+FILL_AFTER = 0.100
+FILL_FROM = 90
+FILL_VERSION = 3
 SLOT_FIRST = 30.0
 HASH_FRAMES = 32  # frame numbers whose hashes are kept for comparing
 RESEND = 0.020
@@ -173,13 +181,16 @@ class Slot:
         self.frames_sent = 0
         self.last_send = 0.0
         self.last_packet = 0.0
-        self.pending = deque()
+        self.pending = deque()  # (input, arrival time)
+        self.owed = 0  # frames filled for it whose inputs are still to come
+        self.filled = 0
         self.dead = False
         self.spoof_logged = False
 
 
 class Match:
-    def __init__(self, tunnel, key, count):
+    def __init__(self, tunnel, key, count, epoch=0):
+        self.epoch = epoch
         self.tunnel = tunnel
         self.key = key
         self.count = count
@@ -208,13 +219,14 @@ class Match:
             ch = slot.messages
             quiet = f"{now - slot.last_packet:.1f}s ago" if slot.last_packet else "never"
             log.info("match %s:   %s%s: last packet %s, messages from it %d, "
-                     "to it %d (%d unacknowledged), inputs %d, frames acked %d",
+                     "to it %d (%d unacknowledged), inputs %d, frames acked %d, filled %d",
                      self.key, self.label(index), " dead" if slot.dead else "", quiet,
                      ch.in_next, ch.out_base + len(ch.out), len(ch.out),
-                     slot.inputs_received, slot.frames_acked)
+                     slot.inputs_received, slot.frames_acked, slot.filled)
 
     def header(self, kind):
-        return bytearray(RELAY_HEADER.pack(RELAY_MAGIC, kind, 0, self.count, 0))
+        return bytearray(RELAY_HEADER.pack(RELAY_MAGIC, kind, 0, self.count,
+                                           self.epoch))
 
     def send(self, slot, packet):
         self.tunnel.send_relay(slot.vip, bytes(packet))
@@ -277,8 +289,11 @@ class Match:
                     continue
                 if slot.inputs_received >= self.frames_end + INPUT_AHEAD:
                     break
-                slot.pending.append(item)
                 slot.inputs_received += 1
+                if slot.owed:
+                    slot.owed -= 1
+                else:
+                    slot.pending.append((item, now))
         elif kind == R_MESSAGES:
             ch = slot.messages
             while ch.out_base < acked and ch.out:
@@ -317,10 +332,27 @@ class Match:
             log.warning("match %s: desync at frame %d: %s", self.key, frame,
                         ", ".join(f"{self.label(i)} {h:08x}" for i, h in sorted(seen.items())))
 
-    def build_frames(self):
-        while all(s.dead or s.pending for s in self.slots):
-            self.frames.append([NO_INPUT if s.dead else s.pending.popleft()
-                                for s in self.slots])
+    def overdue(self, now):
+        """Whether the next frame has waited too long for a late slot."""
+        if self.frames_end < FILL_FROM or any(
+                self.tunnel.lobby.versions.get(s.vip, 0) < FILL_VERSION
+                for s in self.slots if not s.dead):
+            return False
+        waiting = [s.pending[0][1] for s in self.slots if s.pending]
+        return bool(waiting) and now - min(waiting) >= FILL_AFTER
+
+    def build_frames(self, now):
+        while all(s.dead or s.pending for s in self.slots) or self.overdue(now):
+            frame = []
+            for s in self.slots:
+                if s.pending:
+                    frame.append(s.pending.popleft()[0])
+                    continue
+                frame.append(NO_INPUT)
+                if not s.dead:
+                    s.owed += 1
+                    s.filled += 1
+            self.frames.append(frame)
             end = self.frames_end
             if end == 1 or end - self.built_logged >= 3600:
                 self.built_logged = end
@@ -366,7 +398,7 @@ class Match:
     def pump(self, now):
         if all(s.dead for s in self.slots):
             return
-        self.build_frames()
+        self.build_frames(now)
         end = self.frames_end
         for slot in self.slots:
             if not slot.vip or slot.dead:
@@ -577,8 +609,8 @@ class Tunnel(asyncio.DatagramProtocol):
     def relay_received(self, vip, data):
         if len(data) < RELAY_HEADER.size:
             return
-        magic, kind, slot, count, _ = RELAY_HEADER.unpack_from(data)
-        if magic != RELAY_MAGIC or not 3 <= count <= MAX_SLOTS or slot >= count:
+        magic, kind, slot, count, epoch = RELAY_HEADER.unpack_from(data)
+        if magic != RELAY_MAGIC or not 2 <= count <= MAX_SLOTS or slot >= count:
             return
         at = RELAY_HEADER.size
         items = []
@@ -594,6 +626,14 @@ class Tunnel(asyncio.DatagramProtocol):
         # A match in progress no longer needs the lobby (its players' lobby
         # connections may drop); only a new one is found through it.
         entry = self.vip_match.get(vip)
+        if entry and epoch != entry[0].epoch:
+            # The same players' next match; anything older is a stray packet.
+            if (epoch - entry[0].epoch) & 0xFF >= 128:
+                return
+            for key, match in list(self.matches.items()):
+                if match is entry[0]:
+                    self.end_match(key, match, "relay ended (next match)", time.monotonic())
+            entry = None
         if entry and not entry[0].slots[entry[1]].dead:
             match, bound = entry
             if count != match.count or slot != bound:
@@ -605,12 +645,12 @@ class Tunnel(asyncio.DatagramProtocol):
             if not game:
                 return
             match = self.matches.get(game.id)
-            if match and match.count != count:
+            if match and (match.count != count or match.epoch != epoch):
                 return
             if not match:
                 if count > len(game.players) or self.lobby.draining:
                     return
-                match = self.matches[game.id] = Match(self, f"{game.id}/{count}", count)
+                match = self.matches[game.id] = Match(self, f"{game.id}/{count}", count, epoch)
                 log.info("match %s: relay started", match.key)
         match.handle(kind, slot, vip, data, at, items)
 

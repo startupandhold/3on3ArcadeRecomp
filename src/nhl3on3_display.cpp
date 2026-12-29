@@ -2,7 +2,7 @@
 // render-quality presets.
 //
 // The game always thinks it renders 1280x720. For another aspect the camera
-// projection is changed here, and the direct renderer draws the frame wider
+// projection is changed here, and the native renderer draws the frame wider
 // (ultrawide) or taller (portrait), which restores correct proportions.
 
 #include "nhl3on3_display.h"
@@ -41,6 +41,8 @@
 #include "nhl3on3_vr.h"
 #include "runtime_export.h"
 #include "nhl3on3_config.h"
+#include "nhl3on3_settings.h"
+#include "nhl3on3_ui.h"
 
 namespace {
 
@@ -193,7 +195,7 @@ namespace nhl3on3 {
 namespace {
 
 void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
-                  const std::string& aspect_ratio, bool native_renderer) {
+                  const std::string& aspect_ratio, bool legacy_renderer) {
   std::string fps = fps_cap;
   // The game fetches textures through constants it never sets up; without this
   // the GPU module rejects those draws. Reading resolves back in full keeps the
@@ -260,11 +262,11 @@ void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
     return;
   }
   // Ultrawide and portrait draw the 3D scene and the 2D UI at different
-  // widths. The direct renderer does that; the 0.14 SDK's own renderer has no
+  // widths. The native renderer does that; the 0.14 SDK's own renderer has no
   // place for it.
-  if (!native_renderer) {
+  if (legacy_renderer) {
     g_camera_aspect.store(0.0f);
-    REXLOG_WARN("aspect_ratio {} needs the direct renderer (native_renderer); staying at 16:9", aspect_ratio);
+    REXLOG_WARN("aspect_ratio {} does not work with legacy_renderer; staying at 16:9", aspect_ratio);
     return;
   }
   g_camera_aspect.store(float(aspect));
@@ -280,10 +282,10 @@ void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
 rex::ScopeGuard ConfigureDisplay() {
   auto& config = GetConfig();
   return rex::Bind<std::string, std::string, std::string, bool>(
-      [](const std::string& fps_cap, const std::string& quality, const std::string& aspect_ratio, bool native) {
-        ApplyDisplay(fps_cap, quality, aspect_ratio, native);
+      [](const std::string& fps_cap, const std::string& quality, const std::string& aspect_ratio, bool legacy) {
+        ApplyDisplay(fps_cap, quality, aspect_ratio, legacy);
       },
-      config.fps_cap, config.render_quality, config.aspect_ratio, config.native_renderer);
+      config.fps_cap, config.render_quality, config.aspect_ratio, config.legacy_renderer);
 }
 
 #if !defined(_WIN32)
@@ -596,6 +598,8 @@ REX_HOOK_RAW(__imp__VdSwap) {
   original(ctx, base);
 }
 
+int Nhl3on3LocalSide();
+
 namespace topdown {
 
 struct Vec3 {
@@ -702,6 +706,7 @@ void FollowStockDirection(State& state, const Vec3& right, const Vec3& up, const
 struct StickMap {
   float m[4] = {1.0f, 0.0f, 0.0f, 1.0f};  // x' = m0 x + m1 y, y' = m2 x + m3 y
   std::chrono::steady_clock::time_point updated;
+  bool turned = false;  // the online half turn (TurnView)
 };
 std::mutex g_stick_mutex;
 StickMap g_stick;
@@ -737,7 +742,31 @@ void UpdateStickMap(const Vec3& world_up, const Vec3& right, const Vec3& up, con
   }
   std::lock_guard lock(g_stick_mutex);
   std::memcpy(g_stick.m, m, sizeof(m));
+  g_stick.turned = false;
   g_stick.updated = std::chrono::steady_clock::now();
+}
+
+// Online, both consoles' cameras look up the rink the same way, so one of the
+// two sides always attacks down the screen. Lockstep turns every player's
+// stick into a direction with that shared camera, so it must stay as it is;
+// instead the view a down-attacking player sees is turned half way round, and
+// their sticks with it, before they are sent.
+
+// Ends changed (sub_8231C620), which swaps the net each side attacks.
+constexpr uint32_t kEndsSwapped = 0x8314D418;
+// The gameplay camera scrolls evenly about this far from centre ice along the
+// rink (z), with either camera option (18.5 to 42.9 and 15.0 to 44.8).
+constexpr float kCameraReach = 30.3f;
+
+// The way the local player attacks along the rink's long axis (z), or 0 when
+// not in an online match.
+float OnlineAttack() {
+  const int side = Nhl3on3LocalSide();
+  const uint8_t* const membase = nhl3on3::GuestBase();
+  if (side < 0 || !membase || !NHL3_CFG(online_camera_up)) {
+    return 0.0f;
+  }
+  return (side == 0) == (membase[kEndsSwapped] == 0) ? -1.0f : 1.0f;
 }
 
 // Returns the world up axis.
@@ -796,9 +825,13 @@ Vec3 Apply(uint8_t* matrix) {
         Format(pos + at * to_ice), state.handedness);
   }
   FollowStockDirection(state, right, up, at);
+  const float attack = OnlineAttack();
+  if (attack != 0.0f && std::fabs(state.rink_long[2]) > 0.5f) {
+    state.rink_long = Axis(2, attack);
+  }
 
   const Vec3 screen_up =
-      NHL3_CFG(topdown_direction) == "reverse" ? state.rink_long * -1.0f : state.rink_long;
+      attack == 0.0f && NHL3_CFG(topdown_direction) == "reverse" ? state.rink_long * -1.0f : state.rink_long;
   const bool classic = NHL3_CFG(portrait_camera) == "classic" && !nhl3on3::vr::Enabled();
   const double tilt_degrees = classic ? NHL3_CFG(classic_tilt) : NHL3_CFG(topdown_tilt);
   const float tilt = float(std::clamp(tilt_degrees, 0.0, 80.0) * 3.14159265358979 / 180.0);
@@ -904,7 +937,7 @@ void ApplyEye(uint8_t* matrix, const nhl3on3::vr::EyeView& eye) {
   nhl3on3::vr::TableTransform(scale, centre);
   const Vec3 up_axis = g_state.world_up;
   const Vec3 ahead_axis =
-      NHL3_CFG(topdown_direction) == "reverse" ? g_state.rink_long * -1.0f : g_state.rink_long;
+      OnlineAttack() == 0.0f && NHL3_CFG(topdown_direction) == "reverse" ? g_state.rink_long * -1.0f : g_state.rink_long;
   // The camera's right row points to the left of the screen (RenderWare), so
   // the player's right is the top-down camera's right row reversed.
   const Vec3 left_axis = Cross(ahead_axis, up_axis * -1.0f) * g_state.handedness;
@@ -933,6 +966,38 @@ void ApplyEye(uint8_t* matrix, const nhl3on3::vr::EyeView& eye) {
   g_state.written_at = at;
 }
 
+void TurnView(uint8_t* matrix) {
+  const float attack = OnlineAttack();
+  if (attack == 0.0f) {
+    return;
+  }
+  Vec3 rows[4];
+  for (int i = 0; i < 4; ++i) {
+    rows[i] = LoadRow(matrix, i);
+  }
+  const Vec3 &right = rows[0], &at = rows[2];
+  // Only the camera behind the play: intros, replays and celebrations look
+  // across the rink or up at a player.
+  if (std::fabs(right[0]) < 0.95f || std::fabs(at[2]) < 0.4f || at[1] > -0.2f ||
+      at[2] * attack > 0.0f) {
+    return;
+  }
+  for (int i = 0; i < 3; ++i) {
+    rows[i][0] = -rows[i][0];
+    rows[i][2] = -rows[i][2];
+  }
+  rows[3][2] += attack * -2.0f * kCameraReach;
+  for (int i = 0; i < 4; ++i) {
+    StoreRow(matrix, i, rows[i]);
+  }
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true)) {
+    REXLOG_INFO("[camera] online view turned round so this player attacks up the screen");
+  }
+  std::lock_guard lock(g_stick_mutex);
+  g_stick = {{-1.0f, 0.0f, 0.0f, -1.0f}, std::chrono::steady_clock::now(), true};
+}
+
 }  // namespace topdown
 
 namespace nhl3on3 {
@@ -942,6 +1007,7 @@ void RemapPadSticks(uint8_t* base, uint32_t state) {
     return;
   }
   float m[4];
+  bool turned;
   {
     std::lock_guard lock(topdown::g_stick_mutex);
     // Only while the top-down camera is running (menus keep the stock sticks).
@@ -950,9 +1016,21 @@ void RemapPadSticks(uint8_t* base, uint32_t state) {
       return;
     }
     std::memcpy(m, topdown::g_stick.m, sizeof(m));
+    turned = topdown::g_stick.turned;
   }
+  // The camera keeps running behind the pause menu.
+  if (MenuOpen()) {
+    return;
+  }
+  // SHOOTING CONTROLS: ALWAYS UP already reads the right stick as up being
+  // forward whichever way the player skates.
+  constexpr uint32_t kShootingControls = 174;
+  const bool right_always_up = turned && SavedGameSetting(kShootingControls, 0) != 0;
   // X_INPUT_STATE: left stick x, y at +8, +10; right stick at +12, +14.
   for (uint32_t offset : {8u, 12u}) {
+    if (offset == 12u && right_always_up) {
+      break;
+    }
     uint8_t* p = base + state + offset;
     const float x = float(int16_t(uint16_t(p[0] << 8 | p[1])));
     const float y = float(int16_t(uint16_t(p[2] << 8 | p[3])));
@@ -1005,13 +1083,21 @@ void Nhl3on3GameCameraWindowHook(PPCRegister& r25, PPCRegister& f0, PPCRegister&
     topdown::PublishRoof(camera, world_up, eye.tan_x, eye.tan_y);
     return;
   }
-  const float aspect = g_camera_aspect.load(std::memory_order_relaxed);
-  if (aspect <= 0.0f || std::fabs(float(f1.f64) - float(kNativeAspect)) >= 0.001f) {
+  if (std::fabs(float(f1.f64) - float(kNativeAspect)) >= 0.001f) {
     return;
   }
+  const float aspect = g_camera_aspect.load(std::memory_order_relaxed);
   const bool topdown =
-      IsPortrait(aspect) && (NHL3_CFG(portrait_camera) == "topdown" ||
+      aspect > 0.0f && IsPortrait(aspect) && (NHL3_CFG(portrait_camera) == "topdown" ||
                              NHL3_CFG(portrait_camera) == "classic");
+  if (!topdown) {
+    if (uint8_t* const membase = nhl3on3::GuestBase()) {
+      topdown::TurnView(membase + r25.u32);
+    }
+  }
+  if (aspect <= 0.0f) {
+    return;
+  }
   const uint8_t* camera = nullptr;
   topdown::Vec3 world_up{};
   if (topdown) {

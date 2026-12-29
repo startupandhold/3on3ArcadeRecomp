@@ -53,11 +53,11 @@ $Settings = @(
   @{ Tab = 'Graphics'; Key = 'anisotropic_override'; Label = 'Anisotropic filtering'; Kind = 'choice'; Toml = 'int'; Default = '3'
      Choices = [ordered]@{ '-1' = 'Game default'; '0' = 'Off'; '1' = '1x'; '2' = '2x'; '3' = '4x'; '4' = '8x'; '5' = '16x' } }
   @{ Tab = 'Graphics'; Key = 'native_2x_msaa'; Label = 'Native 2x MSAA'; Kind = 'bool'; Toml = 'bool'; Default = 'true' }
-  @{ Tab = 'Graphics'; Key = 'native_renderer'; Label = 'Direct renderer (experimental)'; Kind = 'bool'; Toml = 'bool'; Default = 'false'
-     Tip = 'Draw with the native renderer instead of the SDK''s Xenos emulation. Restart after changing.' }
-  @{ Tab = 'Graphics'; Key = 'native_renderer_api'; Label = 'Direct renderer API'; Kind = 'choice'; Toml = 'string'; Default = 'auto'
+  @{ Tab = 'Graphics'; Key = 'legacy_renderer'; Label = 'Use legacy renderer'; Kind = 'bool'; Toml = 'bool'; Default = 'false'
+     Tip = 'Draw with the older, slower renderer (Xenos emulation). Only for problems with the normal one: 16:9 only. Restart after changing.' }
+  @{ Tab = 'Graphics'; Key = 'native_renderer_api'; Label = 'Graphics API'; Kind = 'choice'; Toml = 'string'; Default = 'auto'
      Choices = [ordered]@{ 'auto' = 'Auto'; 'd3d12' = 'Direct3D 12'; 'vulkan' = 'Vulkan' }
-     Tip = 'Used when Direct renderer is on. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. Restart after changing.' }
+     Tip = 'Not used by the legacy renderer. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. Restart after changing.' }
 
   @{ Tab = 'Game'; Key = 'skip_intro'; Label = 'Skip intro movie'; Kind = 'bool'; Toml = 'bool'; Default = 'true' }
   @{ Tab = 'Game'; Key = 'audio_mute'; Label = 'Mute audio'; Kind = 'bool'; Toml = 'bool'; Default = 'false' }
@@ -108,8 +108,9 @@ function Format-Value($value, $toml) {
 }
 
 function Write-Config($values) {
-  # team_play was a launcher setting; the server now sizes team play games itself.
-  $managed = @{ 'team_play' = $true; 'custom_roster' = $true }
+  # Older launchers wrote these: the server now sizes team play games itself,
+  # and legacy_renderer replaced native_renderer.
+  $managed = @{ 'team_play' = $true; 'native_renderer' = $true; 'custom_roster' = $true }
   foreach ($s in $Settings) {
     if ($s.Kind -eq 'size') {
       $managed['window_width'] = $true

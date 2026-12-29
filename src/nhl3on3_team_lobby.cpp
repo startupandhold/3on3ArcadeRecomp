@@ -70,6 +70,8 @@
 #include "nhl3on3_roster.h"
 #include "nhl3on3_config.h"
 #include "nhl3on3_guest.h"
+#include "nhl3on3_settings.h"
+#include "nhl3on3_ui.h"
 
 #include <format>
 #include <algorithm>
@@ -88,6 +90,8 @@
 #include <rex/ppc/hook.h>
 
 bool Nhl3on3RankedSearch();
+std::string Nhl3on3TakeInvite();
+std::string Nhl3on3InviteHost();
 uint32_t Nhl3on3LocalIp();
 
 // Script native helpers: argument (index) -> value, value -> number,
@@ -742,6 +746,18 @@ std::string Handle(const PPCContext& ctx, uint8_t* base, int32_t code) {
     MaybeSend(ctx, base);
     return {};
   }
+  if (code == 191) {
+    return Nhl3on3InviteHost();
+  }
+  if (code == 190) {
+    // The lobby room, on each chat line: an invitation to show, if any.
+    const std::string host = Nhl3on3TakeInvite();
+    return host.empty() ? "" : std::format("{}{} INVITED YOU TO PLAY. JOIN NOW?", nhl3on3::kLiteralText, host);
+  }
+  if (code == 180) {
+    // CREATE SESSION's first period length: the game's own.
+    return std::to_string(nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPeriodLengthSetting, 20));
+  }
   std::lock_guard lock(g_lobby.mutex);
   Lobby& lobby = g_lobby;
   if (code == 102) {
@@ -1032,6 +1048,9 @@ REX_HOOK_RAW(sub_82AC9248) {
     __imp__sub_82AC9248(ctx, base);
     return;
   }
+  // Sent all the time by the lobby's screens, so a session's settings are in
+  // place before its match starts.
+  nhl3on3::ApplyGameSettings(ctx, base);
   const uint32_t text = GuestText(Handle(ctx, base, code), 0);
   ctx.r3.u64 = text;
   sub_829CC260(ctx, base);

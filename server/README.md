@@ -33,7 +33,14 @@ There is nothing to configure:
   and Online Team Play quick match searches join it too, unless it was
   created as a private session. After that it plays like any team play game:
   everyone lands on Select Sides and the host starts the match. A ranked
-  session takes one opponent.
+  session takes one opponent. The host chooses the period length and whether
+  there are items; everyone who joins plays with those.
+- **Invitations**: in the Online Lobby, pick a player and **Invite to Game**.
+  When you create the session they are asked whether to join, and YES takes
+  them straight to Select Sides. If they are not in the lobby room, they are
+  asked when they enter it.
+- A player whose connection dies before the match starts is dropped after
+  about 15 seconds, and the others can search again.
 
 ## Hosting on Fly.io
 

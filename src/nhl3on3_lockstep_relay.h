@@ -9,7 +9,7 @@ namespace nhl3on3 {
 // Version of the online protocol (server/PROTOCOL_V2.md), sent in tunnel
 // hellos and keepalives and in the lobby's TRF. Bump it whenever gameplay
 // determinism or a wire format changes.
-constexpr uint32_t kNetProtocolVersion = 2;
+constexpr uint32_t kNetProtocolVersion = 3;
 
 }  // namespace nhl3on3
 
@@ -24,6 +24,16 @@ namespace nhl3on3::lockstep_relay {
 
 // The match's dist object was set up as `slot` of `count` slots.
 void OnMultiSetup(uint32_t dist, uint32_t slot, uint32_t count);
+
+// A 2-console match (the game's own 1v1 mode) starts on `dist`, with this
+// console on side `slot`. Relayed only when the server does the relaying.
+void OnPairSetup(uint32_t dist, uint32_t slot);
+
+// The game entered another lobby game (its matches count from 1 again).
+void OnLobbyGame();
+
+// Whether the relay also carries `dist`'s control messages.
+bool CarriesMessages(uint32_t dist);
 
 // The dist object `dist` is being destroyed: stops relaying it, so a later
 // match never pumps the old relay or receives its leftover messages.

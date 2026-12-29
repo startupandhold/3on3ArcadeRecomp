@@ -87,11 +87,12 @@ const std::vector<Setting> kSettings = {
      {{"-1", "Game default"}, {"0", "Off"}, {"1", "1x"}, {"2", "2x"}, {"3", "4x"}, {"4", "8x"},
       {"5", "16x"}}},
     {"Graphics", "native_2x_msaa", "Native 2x MSAA", Kind::Bool, Toml::Bool, "true", {}},
-    {"Graphics", "native_renderer", "Direct renderer (experimental)", Kind::Bool, Toml::Bool, "false",
-     {}, "Draw with the native renderer instead of the SDK's Xenos emulation. Restart after changing."},
-    {"Graphics", "native_renderer_api", "Direct renderer API", Kind::Choice, Toml::String, "auto",
+    {"Graphics", "legacy_renderer", "Use legacy renderer", Kind::Bool, Toml::Bool, "false",
+     {}, "Draw with the older, slower renderer (Xenos emulation). Only for problems with the normal "
+         "one: 16:9 only. Restart after changing."},
+    {"Graphics", "native_renderer_api", "Graphics API", Kind::Choice, Toml::String, "auto",
      {{"auto", "Auto"}, {"d3d12", "Direct3D 12"}, {"vulkan", "Vulkan"}},
-     "Used when Direct renderer is on. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. "
+     "Not used by the legacy renderer. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. "
      "Restart after changing."},
 
     {"Game", "skip_intro", "Skip intro movie", Kind::Bool, Toml::Bool, "true", {}},
@@ -195,8 +196,9 @@ void Load() {
 }
 
 bool Save(std::string& error) {
-  // team_play was a launcher setting; the server now sizes team play games itself.
-  std::set<std::string> managed = {"team_play", "custom_roster"};
+  // Older launchers wrote these: the server now sizes team play games itself,
+  // and legacy_renderer replaced native_renderer.
+  std::set<std::string> managed = {"team_play", "native_renderer", "custom_roster"};
   for (const Setting& s : kSettings) {
     if (s.kind == Kind::Size) {
       managed.insert("window_width");

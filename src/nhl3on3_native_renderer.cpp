@@ -47,6 +47,7 @@
 #include <rex/xenos/texture.h>
 
 #include "nhl3on3_gpu.h"
+#include "nhl3on3_settings.h"
 #include "nhl3on3_shader_library.h"
 #include "nhl3on3_xenos_hlsl.h"
 #endif
@@ -549,8 +550,9 @@ class Renderer {
     // NHL3_GPU_DEBUG=1 turns on the API's validation; its messages are logged.
     desc.timing = perf::Enabled();
     desc.debug = Env("NHL3_GPU_DEBUG") || Env("NHL3_D3D_DEBUG");
-    // NHL3_GPU_API overrides the setting.
+    // NHL3_GPU_API overrides the setting; "none" fails, to test what happens then.
     const std::string api = Env("NHL3_GPU_API") ? Env("NHL3_GPU_API") : GetConfig().native_renderer_api.Get();
+    if (api == "none") return false;
     if (api != "vulkan") gpu_ = gpu::CreateD3D12Device(desc);
     if (!gpu_) gpu_ = gpu::CreateVulkanDevice(desc);
     if (!gpu_ && api == "vulkan") gpu_ = gpu::CreateD3D12Device(desc);
@@ -3820,7 +3822,21 @@ Renderer* EnsureRenderer() {
     g_renderer = renderer.release();
   } else {
     g_init_failed = true;
-    REXLOG_ERROR("[native] renderer failed to start; the screen stays blank");
+    REXLOG_ERROR("[native] renderer failed to start; the next start uses legacy_renderer");
+    nhl3on3::SaveSetting("legacy_renderer", "true");
+#if defined(_WIN32)
+    std::thread([] {
+      MessageBoxA(nullptr,
+                  "The graphics renderer could not start on this computer.\n\n"
+                  "The game will use the legacy renderer from now on. Please start it again.",
+                  "NHL 3 on 3", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+      std::_Exit(1);
+    }).detach();
+#else
+    std::fputs("The graphics renderer could not start. The game will use the legacy renderer from "
+               "now on. Please start it again.\n", stderr);
+    std::_Exit(1);
+#endif
   }
   return g_renderer.load();
 }
@@ -3834,7 +3850,8 @@ void SetGameFolder(const std::filesystem::path& folder) { g_game_folder = folder
 rex::ScopeGuard ConfigureNativeRenderer() {
   auto& config = GetConfig();
   return rex::Bind<bool>(
-      [](bool on) {
+      [](bool legacy) {
+        bool on = !legacy;
 #if !defined(NHL3ON3_HAS_SDK_INTERNALS)
         if (on) REXLOG_WARN("[native] this build has no native renderer (see NHL3ON3_SDK_SOURCE); using the SDK's");
         on = false;
@@ -3844,9 +3861,16 @@ rex::ScopeGuard ConfigureNativeRenderer() {
           // The SDK runs the guest's GPU commands and timing without drawing.
           (void)rex::GetSettingsRegistry().SetText(rex::SettingLayer::kTitle, "gpu.driver", "null");
           REXLOG_INFO("[native] native renderer on: SDK GPU driver set to null");
+        } else if (const auto driver = rex::GetSettingsRegistry().Find("gpu.driver")) {
+          // The first call here comes before the config file is read, with the default (native).
+          const rex::SettingEntry entry = (*driver)->GetEntry();
+          if (entry.layer == rex::SettingLayer::kTitle && entry.text == "null") {
+            (void)(*driver)->Reset();
+            REXLOG_INFO("[native] legacy renderer: SDK GPU driver back to its default");
+          }
         }
       },
-      config.native_renderer);
+      config.legacy_renderer);
 }
 
 bool Enabled() {

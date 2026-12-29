@@ -30,6 +30,7 @@
 #include "nhl3on3_lockstep_relay.h"
 #include "nhl3on3_team_lobby.h"
 #include "nhl3on3_config.h"
+#include "nhl3on3_settings.h"
 
 namespace relay = nhl3on3::lockstep_relay;
 
@@ -46,6 +47,13 @@ REX_FUNC(__imp__sub_82519D08);
 namespace {
 
 constexpr int kMaxSlots = 12;
+
+// Side of this console's (first) player in the match's own numbering: 0 home
+// (red), 1 away (blue), -1 not in an online match. The lobby counts the other
+// way round.
+std::atomic<int> g_local_side{-1};
+// Dist of a new 1v1 match, until the roster shows which side this console is.
+std::atomic<uint32_t> g_pair_dist{0};
 
 uint32_t Load32(const uint8_t* base, uint32_t address) {
   const uint8_t* p = base + address;
@@ -118,8 +126,15 @@ REX_HOOK_RAW(sub_82519D08) {
     Store32(base, 0x82FB600C, uint32_t(forced));
   }
   const uint32_t mode = ctx.r5.u32;
+  nhl3on3::ApplyMatchSettings(ctx, base);
+  REXLOG_INFO("[settings] match starts with period length {}, items {}",
+              nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPeriodLengthSetting, -1),
+              nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPowerUpsSetting, -1));
   const uint32_t existing = slot ? Load32(base, slot) : 0;
   __imp__sub_82519D08(ctx, base);
+  if (!existing && mode != 3 && consoles == 2) {
+    g_pair_dist.store(dist);
+  }
   if (!existing) {
     REXLOG_INFO("[dist] team play: {} consoles (session {}, lobby {}), ranked {}, lockstep "
                 "mode {} -> {}",
@@ -236,6 +251,8 @@ REX_HOOK_RAW(sub_82758228) {
   REXLOG_INFO("[dist] destroy dist {:08X} (owner {:08X}); backtrace: {}", ctx.r4.u32,
               ctx.r3.u32, Nhl3on3GuestBacktrace(ctx, base));
   relay::OnDistDestroyed(ctx.r3.u32);
+  g_pair_dist.store(0);
+  g_local_side.store(-1);
   __imp__sub_82758228(ctx, base);
 }
 
@@ -301,7 +318,7 @@ REX_EXTERN(__imp__sub_82512398);
 REX_HOOK_RAW(sub_82512398) {
   const uint32_t module = ctx.r3.u32, message = ctx.r4.u32;
   const uint32_t dist = module ? Load32(base, module + 4) : 0;
-  if (message && relay::Carries(dist)) {
+  if (message && relay::CarriesMessages(dist)) {
     ctx.r3.u64 = uint32_t(relay::SendControl(base, dist, uint8_t(Load32(base, message)),
                                              Load32(base, message + 8),
                                              Load32(base, message + 4)));
@@ -672,6 +689,8 @@ REX_HOOK_RAW(sub_82B80820) {
   __imp__sub_82B80820(ctx, base);
 }
 
+int Nhl3on3LocalSide() { return g_local_side.load(); }
+
 // Player entry builder (table, side, r5, r6, position, name, flag): appends a
 // 60-byte entry (position at +48) to the 12-slot user table at 0x82FB6014,
 // whose count is at +48. Positions follow the game's name table at
@@ -683,6 +702,16 @@ REX_HOOK_RAW(sub_82513E98) {
   const uint32_t table = ctx.r3.u32;
   const uint32_t index = Load32(base, table + 48);
   const int32_t stock = ctx.r7.s32;
+  // r5 is the controller of a local player, -1 for the others'.
+  if (index == 0) {
+    g_local_side.store(-1);
+  }
+  if (ctx.r5.s32 >= 0 && g_local_side.load() < 0) {
+    g_local_side.store(ctx.r4.s32);
+    if (const uint32_t dist = g_pair_dist.exchange(0)) {
+      relay::OnPairSetup(dist, ctx.r4.u32);
+    }
+  }
   if (g_next_entry_goalie) {
     g_next_entry_goalie = false;
     ctx.r7.u64 = 0;
@@ -950,6 +979,49 @@ REX_HOOK_RAW(sub_82758F40) {
   __imp__sub_82758F40(ctx, base);
 }
 
+namespace {
+
+// How evenly lockstep frames reach the game: the time between frames played,
+// logged every kPaceReport frames, so a player's log shows the waits they saw.
+constexpr uint32_t kPaceReport = 600;
+
+struct Pace {
+  uint32_t dist = 0, frames = 0, waits = 0;
+  double longest_ms = 0, waited_ms = 0, total_ms = 0;
+  std::chrono::steady_clock::time_point last{};
+};
+std::mutex g_pace_mutex;
+Pace g_pace;
+
+void NotePace(uint32_t dist, uint32_t rate_ms, int32_t frame) {
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard lock(g_pace_mutex);
+  Pace& p = g_pace;
+  if (p.dist != dist || frame <= 1) {
+    p = Pace{};
+    p.dist = dist;
+    p.last = now;
+    return;
+  }
+  const double gap = std::chrono::duration<double, std::milli>(now - p.last).count();
+  p.last = now;
+  p.total_ms += gap;
+  p.longest_ms = std::max(p.longest_ms, gap);
+  if (gap >= 100) {
+    ++p.waits;
+    p.waited_ms += gap - rate_ms;
+  }
+  if (++p.frames < kPaceReport) {
+    return;
+  }
+  REXLOG_INFO("[pace] to frame {}: {:.1f} ms per frame (input rate {} ms), longest gap {:.0f} ms, "
+              "{} gaps over 100 ms ({:.0f} ms lost)",
+              frame, p.total_ms / p.frames, rate_ms, p.longest_ms, p.waits, p.waited_ms);
+  p = Pace{.dist = dist, .last = now};
+}
+
+}  // namespace
+
 REX_HOOK_RAW(sub_82758BE8) {
   const uint32_t dist = ctx.r3.u32, types = ctx.r4.u32, datas = ctx.r5.u32,
                  lengths = ctx.r6.u32;
@@ -959,6 +1031,9 @@ REX_HOOK_RAW(sub_82758BE8) {
     __imp__sub_82758BE8(ctx, base);
   }
   const int32_t frame = int32_t(ctx.r3.u32);
+  if (frame > 0) {
+    NotePace(dist, Load32(base, dist + kDistInputRate), frame);
+  }
   if (NHL3_CFG(dist_trace) <= 0 || frame <= 0 || !dist || !types || !lengths ||
       !ShouldLog(uint32_t(frame))) {
     return;

@@ -16,7 +16,7 @@ Config& GetConfig() {
 const std::vector<FlatName>& FlatNames() {
   static const std::vector<FlatName> names = [] {
     // Releases before the 0.14 SDK kept every setting at the top of nhl3on3.toml.
-    constexpr std::array<std::string_view, 60> kFlatNames = {
+    constexpr std::array<std::string_view, 61> kFlatNames = {
       "aspect_ratio",
       "ultrawide_fov",
       "portrait_camera",
@@ -48,6 +48,7 @@ const std::vector<FlatName>& FlatNames() {
       "online_ip",
       "online_xuid",
       "online_gamertag",
+      "online_camera_up",
       "online_name_prompt",
       "online_local_users",
       "team_play",
@@ -71,7 +72,7 @@ const std::vector<FlatName>& FlatNames() {
       "vr_hud_scale",
       "vr_frame_lag",
       "draw_trace",
-      "native_renderer",
+      "legacy_renderer",
       "native_renderer_api",
       "ultrawide_ui_16x9",
       "portrait_ui_position",

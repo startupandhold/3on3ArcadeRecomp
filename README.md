@@ -116,7 +116,7 @@ that differ from the defaults and keeps any other lines you add by hand.
 | Tab | Settings |
 | --- | --- |
 | Display | Fullscreen, window size, monitor, aspect ratio (16:9, 16:10, 21:9, 32:9, auto or custom), frame rate cap (60 to 240 or unlocked), VSync |
-| Graphics | Internal resolution (720p, 1440p, 2160p), anisotropic filtering, native 2x MSAA, direct renderer (experimental), direct renderer API (Auto, Direct3D 12, Vulkan) |
+| Graphics | Internal resolution (720p, 1440p, 2160p), anisotropic filtering, native 2x MSAA, use legacy renderer, graphics API (Auto, Direct3D 12, Vulkan) |
 | Game | Skip intro movie, mute audio, controller backend (Windows), keyboard as controller |
 | Online | Online play, gamertag, server, connect through server, advertised IP |
 
@@ -147,6 +147,13 @@ a number to the second one (`turtle` becomes `turtle2`).
 Up to three skaters and a goalie per team; every player needs the same
 release version. A team's fourth player plays goalie, or set `--play_goalie=true`
 (Extra arguments) to ask for it.
+
+Everyone attacks up their own screen, whichever side they are on
+(`online_camera_up = false` keeps the shared camera). Controllers start on
+the Skill Stick; change it with Y on Select Sides. In the Online Lobby, pick
+a player and **Invite to Game**: once you create the session, they are asked
+to join.
+
 To run your own server, see [server/README.md](server/README.md).
 
 ## Troubleshooting
@@ -160,6 +167,9 @@ To run your own server, see [server/README.md](server/README.md).
 - **The Linux launcher shows a Vulkan error:** install your GPU's Vulkan
   driver (for example `mesa-vulkan-drivers` on Debian/Ubuntu). You can still
   edit `nhl3on3.toml` by hand and run `./nhl3on3`.
+- **Wrong or missing graphics:** turn on **Use legacy renderer** on the
+  launcher's Graphics tab. The game does this itself if its renderer cannot
+  start on your computer.
 - **Steam Deck:** use the Linux archive, not the Windows zip. If the game
   closes at startup, confirm SteamOS is 3.6 or newer (`ldd --version` should
   report glibc 2.38 or later). Desktop Mode needs a Vulkan driver, which
@@ -236,7 +246,7 @@ play.
 
 The project builds against ReXGlue SDK 0.14.0-dev (nightly `1067d550`). It starts and reaches the title screen on Windows. The SDK moved to modular DLLs and a settings registry, so some features are not ported yet:
 
-- **Ultrawide / portrait output and the Top-down camera**: these need the direct renderer (`native_renderer = true`). With the SDK's own renderer the output stays 16:9 and a warning is logged.
+- **Ultrawide / portrait output and the Top-down camera**: these need the native renderer, which is the default. With `legacy_renderer = true` (the SDK's own renderer) the output stays 16:9 and a warning is logged.
 - **VR (OpenXR)**: stubbed off for the same reason.
 - **Online play**: works again. The SDK no longer exposes the native socket behind a guest socket handle, so the game link uses UDP sockets of its own. Releases v0.5.0 to v0.5.7 reach the lobby but not the opponent, so both players need a newer one.
 - **Linux build and launcher**: rebuilt against 0.14 for desktop Linux and

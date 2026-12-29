@@ -8,7 +8,8 @@
 // that owns it. Changes made in the options menus are written to the
 // game_settings line of nhl3on3.toml as "id=value" pairs and replayed through
 // the same setter once the adapter exists. In online games they go back to
-// the game's defaults (see UseDefaultGameSettings).
+// the game's defaults, plus what the session's host chose
+// (see UseDefaultGameSettings and SetSessionSettings).
 
 #include "nhl3on3_settings.h"
 
@@ -41,6 +42,15 @@ namespace {
 constexpr uint32_t kMenuChange = 0x8258B724;
 constexpr uint32_t kSetterStart = 0x82580C90, kSetterEnd = 0x825815E0;
 constexpr uint32_t kMaxSettingId = 188;
+// Each player's own controls, seven players each: preset, shooting controls.
+// They change nothing for the others and the game shares them online itself.
+constexpr uint32_t kControlPreset = 167, kPersonalEnd = 181;
+constexpr int32_t kSkillStick = 0;
+constexpr uint32_t kLocalPlayers = 4;
+
+bool IsPersonal(uint32_t id) {
+  return id >= kControlPreset && id < kPersonalEnd;
+}
 
 std::mutex g_mutex;
 std::filesystem::path g_config_path;
@@ -50,8 +60,16 @@ std::map<uint32_t, int32_t> g_saved;
 std::map<uint32_t, int32_t> g_defaults;
 bool g_loaded = false;
 std::atomic<bool> g_restored{false};
-std::atomic<bool> g_want_defaults{false};
-std::atomic<bool> g_using_defaults{false};
+std::atomic<uint32_t> g_adapter{0};
+// Whether an online game wants everyone's settings alike, what its host chose
+// (by setting id), and a count of changes to either; g_applied is the change
+// last put into effect.
+bool g_want_defaults = false;
+std::map<uint32_t, int32_t> g_session;
+std::atomic<uint32_t> g_change{0};
+std::atomic<uint32_t> g_applied{0};
+// Settings the session changed, to put back after it.
+std::set<uint32_t> g_overridden;
 
 std::map<uint32_t, int32_t> Parse(std::string_view text) {
   std::map<uint32_t, int32_t> out;
@@ -243,8 +261,27 @@ void SaveSetting(std::string_view name, std::string_view value) {
   RewriteConfig(name, value);
 }
 
+int32_t SavedGameSetting(uint32_t id, int32_t fallback) {
+  std::lock_guard lock(g_mutex);
+  const auto it = g_saved.find(id);
+  return it == g_saved.end() ? fallback : it->second;
+}
+
 void UseDefaultGameSettings(bool use_defaults) {
-  g_want_defaults.store(use_defaults);
+  std::lock_guard lock(g_mutex);
+  if (g_want_defaults != use_defaults || !g_session.empty()) {
+    g_want_defaults = use_defaults;
+    g_session.clear();
+    ++g_change;
+  }
+}
+
+void SetSessionSettings(const std::map<uint32_t, int32_t>& settings) {
+  std::lock_guard lock(g_mutex);
+  if (g_want_defaults && g_session != settings) {
+    g_session = settings;
+    ++g_change;
+  }
 }
 
 }  // namespace nhl3on3
@@ -284,9 +321,76 @@ void NoteDefault(PPCContext& ctx, uint8_t* base, uint32_t adapter, uint32_t id) 
   const int32_t value = ReadSetting(ctx, base, adapter, id);
   std::lock_guard lock(g_mutex);
   g_defaults.try_emplace(id, value);
+  REXLOG_INFO("[settings] the game's own {} is {}", id, value);
 }
 
 }  // namespace
+
+int32_t nhl3on3::ReadGameSetting(const PPCContext& ctx, uint8_t* base, uint32_t id, int32_t fallback) {
+  const uint32_t adapter = g_adapter.load(std::memory_order_relaxed);
+  if (!adapter) {
+    return fallback;
+  }
+  PPCContext call = ctx;
+  return ReadSetting(call, base, adapter, id);
+}
+
+void nhl3on3::ApplyMatchSettings(PPCContext& ctx, uint8_t* base) {
+  {
+    std::lock_guard lock(g_mutex);
+    if (g_want_defaults) {
+      ++g_change;
+    }
+  }
+  ApplyGameSettings(ctx, base);
+}
+
+void nhl3on3::ApplyGameSettings(PPCContext& ctx, uint8_t* base) {
+  const uint32_t adapter = g_adapter.load(std::memory_order_relaxed);
+  if (!adapter || g_applied.load(std::memory_order_relaxed) == g_change.load()) {
+    return;
+  }
+  std::map<uint32_t, int32_t> session;
+  {
+    std::lock_guard lock(g_mutex);
+    session = g_session;
+  }
+  for (const auto& [id, value] : session) {
+    NoteDefault(ctx, base, adapter, id);
+  }
+  std::map<uint32_t, int32_t> values;
+  bool online;
+  {
+    std::lock_guard lock(g_mutex);
+    g_applied.store(g_change.load());
+    online = g_want_defaults;
+    for (const auto& [id, value] : g_defaults) {
+      if (IsPersonal(id)) {
+        continue;
+      }
+      const auto saved = g_saved.find(id);
+      const auto chosen = session.find(id);
+      if (online) {
+        values.emplace(id, chosen != session.end() ? chosen->second : value);
+      } else if (saved != g_saved.end()) {
+        values.emplace(id, saved->second);
+      } else if (g_overridden.contains(id)) {
+        values.emplace(id, value);
+      }
+    }
+    g_overridden.clear();
+    for (const auto& [id, value] : session) {
+      g_overridden.insert(id);
+    }
+  }
+  REXLOG_INFO("[settings] online game {}: {} settings back to {}, {} set by its host",
+              online ? "joined" : "left", values.size(),
+              online ? "the game's defaults" : "their saved values", session.size());
+  for (const auto& [id, value] : values) {
+    WriteSetting(ctx, base, adapter, id, value);
+    REXLOG_INFO("[settings]   {} = {}", id, value);
+  }
+}
 
 // Settings adapter setter(adapter, id, value).
 REX_HOOK_RAW(sub_82580C90) {
@@ -314,14 +418,14 @@ REX_HOOK_RAW(sub_82580C90) {
 
 // Settings adapter instance (created on first use, then fetched for every
 // settings access). The saved options are applied through the setter the
-// first time it exists, and swapped for or back from the game's defaults when
-// UseDefaultGameSettings changes.
+// first time it exists.
 REX_HOOK_RAW(sub_8258B5D0) {
   __imp__sub_8258B5D0(ctx, base);
   const uint32_t adapter = ctx.r3.u32;
   if (!adapter) {
     return;
   }
+  g_adapter.store(adapter, std::memory_order_relaxed);
   if (!g_restored.load(std::memory_order_relaxed) && !g_restored.exchange(true)) {
     std::map<uint32_t, int32_t> saved;
     {
@@ -338,30 +442,12 @@ REX_HOOK_RAW(sub_8258B5D0) {
         REXLOG_INFO("[settings] restored {} = {}", id, value);
       }
     }
-  }
-  const bool want_defaults = g_want_defaults.load(std::memory_order_relaxed);
-  if (g_using_defaults.load(std::memory_order_relaxed) == want_defaults ||
-      g_using_defaults.exchange(want_defaults) == want_defaults) {
-    return;
-  }
-  std::map<uint32_t, int32_t> values;
-  {
-    std::lock_guard lock(g_mutex);
-    if (want_defaults) {
-      values = g_defaults;
-    } else {
-      for (const auto& [id, value] : g_saved) {
-        if (g_defaults.contains(id)) {
-          values.emplace(id, value);
-        }
+    // The game starts everyone on button controls.
+    for (uint32_t id = kControlPreset; id < kControlPreset + kLocalPlayers; ++id) {
+      if (!saved.contains(id) || !NHL3_CFG(restore_game_settings)) {
+        WriteSetting(ctx, base, adapter, id, kSkillStick);
       }
     }
   }
-  REXLOG_INFO("[settings] online game {}: {} settings back to {}",
-              want_defaults ? "joined" : "left", values.size(),
-              want_defaults ? "the game's defaults" : "their saved values");
-  for (const auto& [id, value] : values) {
-    WriteSetting(ctx, base, adapter, id, value);
-    REXLOG_INFO("[settings]   {} = {}", id, value);
-  }
+  nhl3on3::ApplyGameSettings(ctx, base);
 }

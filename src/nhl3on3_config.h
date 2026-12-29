@@ -139,6 +139,9 @@ class Config : public rex::SettingOwner {
   REX_SETTING(bool, online_name_prompt, false,
         "Ask for the online gamertag when the game starts, then turn this off "
         "again (for launchers that have no text fields)");
+  REX_SETTING(bool, online_camera_up, true,
+        "Online, turn the view so you always attack up the screen, whichever "
+        "side you are on; false shows both sides the game's own camera");
   REX_SETTING(i32, online_local_users, 1,
         "Local players signed in to LIVE (1-4), one per controller; extra "
         "players get their own XUID and a guest-style gamertag such as 'Name(1)'",
@@ -220,8 +223,8 @@ class Config : public rex::SettingOwner {
         "Wrong, the rink swims as you move your head; F9 cycles it while playing");
 
   // "NHL3on3/Display"
-  REX_SETTING(bool, native_renderer, false,
-        "Draw with the native renderer (Direct3D 12 or Vulkan) instead of the SDK's Xenos emulation",
+  REX_SETTING(bool, legacy_renderer, false,
+        "Draw with the SDK's Xenos emulation instead of the native renderer (Direct3D 12 or Vulkan)",
         kRequiresRestart);
   REX_SETTING(std::string, native_renderer_api, "auto",
         "Graphics API of the native renderer: auto (Direct3D 12 on Windows, Vulkan elsewhere), d3d12 or vulkan",

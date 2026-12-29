@@ -453,6 +453,125 @@ class LobbyTests(Base):
         self.lobby.leave_room(c)
         self.assertEqual(who()["RI"], "0")
 
+    def tunneled(self, n):
+        """`n` signed-in players with live tunnels -> [(client, address)]."""
+        out = []
+        for i in range(n):
+            addr = ("1.2.4.%d" % (i + 1), 6000 + i)
+            c = self.client(t.format_ip(self.register(addr, version=3)[0]), addr[0])
+            c.persona, c.signed_in = "P%d" % i, True
+            out.append((c, addr))
+        return out
+
+    def search(self, client, ranked=True):
+        self.lobby.quick_match(client, {
+            "MODE": "2", "SYSFLAGS": str(lobby_mod.RANKED_SYSFLAG if ranked else 0)})
+
+    def test_silent_player_not_paired(self):
+        (a, _), (b, addr), (c, _) = self.tunneled(3)
+        self.search(b)
+        self.clock.now += lobby_mod.QUIET + 1
+        for player in (a, c):
+            self.tunnel.by_vip[player.vip].last_seen = self.clock.now
+        self.search(a)
+        self.assertIsNone(a.game)
+        self.search(c)
+        self.assertIs(a.game, c.game)
+        # Heard again, it can be paired.
+        self.recv(keepalive(b.vip), addr)
+        self.lobby.leave_game(a)
+        self.search(a)
+        self.assertIs(a.game, b.game)
+
+    def test_unreachable_behind_proxy_not_paired(self):
+        self.lobby.trust_proxy = True
+        a, b = self.client("10.66.0.1"), self.client("10.66.0.2")
+        self.search(a)
+        self.search(b)
+        self.assertIsNone(a.game)
+
+    def test_silent_opponent_dropped_before_start(self):
+        (a, addr), (b, _) = self.tunneled(2)
+        self.search(a)
+        self.search(b)
+        self.assertIs(a.game, b.game)
+        self.clock.now += lobby_mod.GONE + 1
+        self.recv(keepalive(a.vip), addr)
+        a.writer.data.clear()
+        self.lobby.drop_gone(self.clock.now)
+        self.assertTrue(b.writer.transport.aborted)
+        self.assertFalse(a.writer.transport.aborted)
+        self.assertNotIn(b, a.game.players if a.game else [])
+        self.assertTrue([d for d in a.writer.data if d.startswith(b"+mgm")])
+
+    def test_silent_player_kept_once_started(self):
+        (a, _), (b, _) = self.tunneled(2)
+        self.search(a)
+        self.search(b)
+        self.lobby.reply(b"gsta", {}, a.game.players[0])
+        self.clock.now += lobby_mod.GONE + 1
+        self.lobby.drop_gone(self.clock.now)
+        self.assertFalse(a.writer.transport.aborted or b.writer.transport.aborted)
+
+    def test_invitation(self):
+        (host, _), (guest, _), (late, _) = self.tunneled(3)
+        for c in (host, guest):
+            self.lobby.enter_room(c, {"IDENT": str(lobby_mod.ROOM_ID)})
+        self.lobby.invite(host, ["P1", "p2"], "")
+        invited = lambda c: [d for d in c.writer.data  # noqa: E731
+                             if d.startswith(b"+msg") and b"INVITED YOU TO THEIR GAME." in d]
+        self.assertFalse(invited(guest))
+        guest.writer.data.clear()
+        self.lobby.create_game(host, {"SYSFLAGS": "0", "NAME": "P0-1"})
+        self.assertEqual(len(invited(guest)), 1)
+        # Its game can only join a host it knows to be in a game.
+        usr = [i for i, d in enumerate(guest.writer.data) if d.startswith(b"+usr")]
+        self.assertTrue(usr and usr[0] < guest.writer.data.index(invited(guest)[0]))
+        self.assertIn(b"G=%d" % host.game.id, guest.writer.data[usr[0]])
+        # Someone elsewhere is asked on entering the room, once.
+        self.assertFalse(invited(late))
+        for _ in range(2):
+            self.lobby.enter_room(late, {"IDENT": str(lobby_mod.ROOM_ID)})
+        self.assertEqual(len(invited(late)), 1)
+        self.lobby.join_game(guest, {"NAME": "P0-1"})
+        self.assertIs(guest.game, host.game)
+
+    def pair_inputs(self, addrs, frame, slots=(0, 1), epoch=0):
+        for slot in slots:
+            packet = bytearray(relay(t.R_INPUTS, slot, 2, frame, frame, [(2, b"%d" % slot)]))
+            packet[t.HEADER.size + t.RELAY_HEADER.size - 1] = epoch
+            self.recv(bytes(packet), addrs[slot])
+
+    @mock.patch.object(t, "FILL_FROM", 1)
+    def test_pair_relay_fills_a_late_input(self):
+        players = self.team(2)
+        addrs = [addr for addr, _ in players]
+        for _, vip in players:
+            self.lobby.versions[vip] = t.FILL_VERSION
+        self.pair_inputs(addrs, 0)
+        match = self.tunnel.matches[self.game.id]
+        self.assertEqual(match.frames_end, 1)
+        self.pair_inputs(addrs, 1, slots=(0,))
+        self.tunnel.tick(self.clock.now)
+        self.assertEqual(match.frames_end, 1)
+        self.clock.now += t.FILL_AFTER + 0.01
+        self.tunnel.tick(self.clock.now)
+        self.assertEqual(match.frames_end, 2)
+        self.assertEqual(match.frames[-1], [(2, b"0"), t.NO_INPUT])
+        self.assertEqual(match.slots[1].filled, 1)
+
+    def test_next_match_replaces_the_relay(self):
+        addrs = [addr for addr, _ in self.team(2)]
+        self.pair_inputs(addrs, 0, epoch=1)
+        first = self.tunnel.matches[self.game.id]
+        self.pair_inputs(addrs, 0, epoch=2)
+        second = self.tunnel.matches[self.game.id]
+        self.assertIsNot(first, second)
+        self.assertEqual(second.frames_end, 1)
+        self.pair_inputs(addrs, 1, epoch=1)  # a stray packet of the first match
+        self.assertIs(self.tunnel.matches[self.game.id], second)
+        self.assertEqual(second.frames_end, 1)
+
     def test_non_host_gsta_not_broadcast(self):
         players = [self.client("10.66.0.%d" % i) for i in (1, 2, 3)]
         Game({}, players, ranked=False)

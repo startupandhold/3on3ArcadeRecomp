@@ -49,6 +49,12 @@ MATCH_NOTIFY_DELAY = 1.0
 # apart until one of them has searched for PAIR_WAIT seconds.
 PAIR_RTT = 250
 PAIR_WAIT = 20.0
+# A console's tunnel is heard at least every 5 seconds (its keepalives). Quick
+# match passes over one quiet for longer than QUIET (its machine sleeps, or
+# its network is gone), and one quiet for GONE before its game starts is
+# dropped: the others would wait at Select Sides for a player without a name.
+QUIET = 8.0
+GONE = 16.0
 CHAT_LIMIT, CHAT_WINDOW = 5, 2.0  # messages per that many seconds, per client
 MAX_CONNECTIONS_PER_IP = 16  # a LAN party or shared NAT has several
 SEND_BUFFER_LIMIT = 1 << 20  # unsent bytes before a client is dropped
@@ -237,6 +243,9 @@ class Game:
         self.room = 0
         # Whether the room has been told about it (see Lobby.update_listing).
         self.listed = False
+        self.started = False  # its host sent gsta
+        # Invited players (persona, lowercase) already shown the invitation.
+        self.prompted = set()
         # Started (gsta) or lost its host: no one else may join.
         self.closed = False
         self.when = datetime.datetime.now()
@@ -310,6 +319,26 @@ class Lobby:
                  f"registered from {peer.addr[0]}" if peer else "not registered")
         return False
 
+    def silence(self, client, now):
+        """Seconds since `client`'s tunnel was last heard; None if it has none."""
+        peer = self.tunnel and self.tunnel.by_vip.get(client.vip)
+        return now - peer.last_seen if peer else None
+
+    def reachable(self, client, now):
+        """Whether an opponent could play `client` now. Behind Fly's proxy
+        only the tunnel connects players."""
+        silence = self.silence(client, now)
+        return not self.trust_proxy if silence is None else silence <= QUIET
+
+    def drop_gone(self, now):
+        """Drops the players of games not started yet that went silent; the
+        others are told the session is no longer available."""
+        for c in list(self.clients):
+            if c.game and not c.game.started and (self.silence(c, now) or 0) > GONE:
+                log.info("%s dropped: silent before game %d started", c.name, c.game.id)
+                self.leave_game(c)
+                c.writer.transport.abort()
+
     def tunnel_lost(self, vip):
         """The tunnel peer `vip` timed out, so its game is gone: drops its
         lobby connection rather than wait for the read timeout."""
@@ -337,7 +366,8 @@ class Lobby:
         enable_keepalive(writer.get_extra_info("socket"))
         self.clients.add(client)
         self.reindex(client, None)
-        log.info("connection %s from %s:%s", client.id, peer[0], peer[1])
+        # Health checks connect all the time; they never sign in.
+        log.debug("connection %s from %s:%s", client.id, peer[0], peer[1])
         buffer = b""
         header = self.trust_proxy
         try:
@@ -361,7 +391,7 @@ class Lobby:
                             ip = parts[2].removeprefix("::ffff:")
                             old, client.peer_ip, client.trusted = client.ip, ip, True
                             self.reindex(client, old)
-                            log.info("connection %s is from %s", client.id, client.peer_ip)
+                            log.debug("connection %s is from %s", client.id, client.peer_ip)
                             self.admit(client)
                 while len(buffer) >= 12:
                     length = struct.unpack(">I", buffer[8:12])[0]
@@ -388,7 +418,8 @@ class Lobby:
             self.leave_room(client)
             self.clients.discard(client)
             self.reindex(client, client.ip)
-            log.info("%s disconnected", client.name)
+            log.log(logging.INFO if client.signed_in else logging.DEBUG,
+                    "%s disconnected", client.name)
             writer.close()
 
     def admit(self, client):
@@ -474,6 +505,8 @@ class Lobby:
         game.players.remove(client)
         log.info("game %d: %s left", game.id, client.name)
         client.send(self.who_frame(client))
+        if client.room == ROOM_ID:
+            self.update_presence(client)
         if host_left or not game.players:
             self.close(game)
         if game.players:
@@ -515,7 +548,9 @@ class Lobby:
             ranked = False
         kind = "ranked" if ranked else "team play"
         if not ranked:
-            game = next((g for g in self.open_games if g.open_to(client)), None)
+            now = time.monotonic()
+            game = next((g for g in self.open_games if g.open_to(client)
+                         and self.reachable(g.players[0], now)), None)
             if game:
                 game.players.append(client)
                 client.game = game
@@ -538,7 +573,11 @@ class Lobby:
         that may meet: unless one has waited PAIR_WAIT, not two whose pings
         add up to more than PAIR_RTT."""
         for i, a in enumerate(queue):
+            if not self.reachable(a, now):
+                continue
             for b in queue[i + 1:]:
+                if not self.reachable(b, now):
+                    continue
                 if (a.rtt and b.rtt and a.rtt + b.rtt > PAIR_RTT
                         and now - a.search_since < PAIR_WAIT):
                     continue
@@ -559,6 +598,7 @@ class Lobby:
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
+            self.drop_gone(now)
             if self.draining:
                 continue
             for (ranked, *_), queue in list(self.queues.items()):
@@ -622,6 +662,9 @@ class Lobby:
                  "ranked" if ranked else "team play", ", private" if private else "",
                  game.id, client.name, f"{client.roster:08x}" if client.roster else "stock")
         client.send(lobby_frame(b"gcre", self.game_info(game)))
+        if client.room == ROOM_ID:
+            self.update_presence(client)
+        self.update_listing(game)
         for persona in sorted(client.invites):
             self.send_invite(client, persona)
         # A team play search already waiting for a second player joins it.
@@ -674,6 +717,15 @@ class Lobby:
                 member.send(lobby_frame(b"+agm", self.listing(game)))
             elif member not in game.players:
                 member.send(lobby_frame(b"+agm", {"IDENT": game.id}, status=b"ugam"))
+
+    def update_presence(self, client):
+        """Tells the players waiting in the room which game `client` is in
+        (+usr's G). Their games only join a named player's game (an accepted
+        invitation) if they know of it."""
+        frame = self.who_frame(client, b"+usr")
+        for member in self.room_members():
+            if member is not client and not member.game:
+                member.send(frame)
 
     def search_games(self, client, request):
         """gsea (CUSTOM MATCH): the reply carries the number of games, then
@@ -739,6 +791,8 @@ class Lobby:
         log.info("custom match: %s joins game %d (%d consoles: %s)", client.name, game.id,
                  len(game.players), ", ".join(p.name for p in game.players))
         client.send(lobby_frame(b"gjoi", self.game_info(game)))
+        if client.room == ROOM_ID:
+            self.update_presence(client)
         self.notify_later(game, [client])
 
     def who_frame(self, client, cmd=b"+who"):
@@ -809,6 +863,11 @@ class Lobby:
                 member.send(self.who_frame(client, b"+usr"))
         client.send(self.who_frame(client))
         self.room_population()
+        persona = client.persona.lower()
+        for game in self.open_games:
+            if (self.invited_to(game, client) and game.joinable(client)
+                    and persona not in game.prompted):
+                self.send_invite(game.players[0], persona)
 
     def leave_room(self, client):
         if client.room != ROOM_ID:
@@ -861,7 +920,12 @@ class Lobby:
                        if c.signed_in and c.persona.lower() == persona), None)
         if target is None or target.game is host.game:
             return
+        # Only the room shows it; anyone elsewhere gets it on entering the room.
+        if target.room != ROOM_ID or target.game:
+            return
+        host.game.prompted.add(persona)
         log.info("invite: %s invites %s to game %d", host.name, target.name, host.game.id)
+        # The game's prompt goes by this text (NoteInvite, src/nhl3on3_net.cpp).
         self.notice(target, "INVITED YOU TO THEIR GAME. PRESS Y (VIEW SESSIONS) TO JOIN.",
                     sender=host.persona)
 
@@ -937,6 +1001,7 @@ class Lobby:
                 client.send(lobby_frame(b"+ses", self.game_info(client.game)))
                 return []
             if not client.game.closed:
+                client.game.started = True
                 self.close(client.game)
                 log.info("game %d: started with %d consoles", client.game.id,
                          len(client.game.players))

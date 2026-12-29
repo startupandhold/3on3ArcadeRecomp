@@ -51,7 +51,7 @@
       "id": "aspect_ratio",
       "label": "Aspect ratio",
       "group": "Display",
-      "help": "Wider than 16:9 widens the in-game camera. Anything other than 16:9 needs Direct renderer. Auto matches the desktop.",
+      "help": "Wider than 16:9 widens the in-game camera. Anything other than 16:9 does not work with the legacy renderer. Auto matches the desktop.",
       "choices": [
         { "label": "16:9", "set": { "aspect_ratio": "\"16:9\"" } },
         { "label": "16:10", "set": { "aspect_ratio": "\"16:10\"" } },
@@ -84,21 +84,21 @@
       "defaults": { "native_2x_msaa": "true" }
     },
     {
-      "id": "native_renderer",
-      "label": "Direct renderer",
+      "id": "legacy_renderer",
+      "label": "Use legacy renderer",
       "group": "Graphics",
-      "help": "Experimental. Draws with the native renderer instead of the SDK's Xenos emulation. Needs a restart.",
+      "help": "Draws with the older, slower renderer (Xenos emulation). Only for problems with the normal one. Needs a restart.",
       "choices": [
-        { "label": "Off", "set": { "native_renderer": "false" } },
-        { "label": "On", "set": { "native_renderer": "true" } }
+        { "label": "Off", "set": { "legacy_renderer": "false" } },
+        { "label": "On", "set": { "legacy_renderer": "true" } }
       ],
-      "defaults": { "native_renderer": "false" }
+      "defaults": { "legacy_renderer": "false" }
     },
     {
       "id": "native_renderer_api",
-      "label": "Direct renderer API",
+      "label": "Graphics API",
       "group": "Graphics",
-      "help": "Used when Direct renderer is on. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. Needs a restart.",
+      "help": "Not used by the legacy renderer. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. Needs a restart.",
       "choices": [
         { "label": "Auto", "set": { "native_renderer_api": "\"auto\"" } },
         { "label": "Direct3D 12", "set": { "native_renderer_api": "\"d3d12\"" } },

@@ -14,22 +14,26 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <set>
 #include <random>
 #include <stdexcept>
+#include <system_error>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -267,6 +271,7 @@ struct Tunnel {
   std::atomic<uint32_t> rtt_min_ms{0};
   // online_tunnel was on but the server never answered, so play is direct.
   std::atomic<bool> fell_back{false};
+  std::atomic<uint32_t> server_version{0};
 };
 
 Tunnel g_tunnel;
@@ -353,6 +358,7 @@ void TunnelWelcomed(const uint8_t* body, size_t size) {
     t.token = GetLE32(body + 8);
   }
   const uint32_t version = size >= 16 ? GetLE32(body + 12) : 1;
+  t.server_version.store(version);
   if (version != nhl3on3::kNetProtocolVersion) {
     REXLOG_WARN("[net] tunnel: server speaks protocol version {}, this build {}", version,
                 nhl3on3::kNetProtocolVersion);
@@ -1248,9 +1254,74 @@ std::string LobbySummary(std::string_view body) {
   return out.size() > 240 ? out.substr(0, 240) + "..." : out;
 }
 
+// The options the host chose on CREATE SESSION, from the game's PARAMS: its GS
+// list holds the session values the screen set, in hexadecimal by index
+// (custom_CreateCriteria, tools/ui_mod.py). Quick matches leave them empty.
+std::map<uint32_t, int32_t> SessionSettings(std::string_view params) {
+  constexpr size_t kItemsIndex = 2, kPeriodIndex = 3;
+  std::map<uint32_t, int32_t> out;
+  params = params.substr(0, params.find('\n'));
+  const size_t at = params.find("GS%3d");
+  if (at == std::string_view::npos) {
+    return out;
+  }
+  std::string_view list = params.substr(at + 5);
+  list = list.substr(0, list.find('%'));
+  std::array<int32_t, kPeriodIndex + 1> values;
+  values.fill(-1);
+  for (int32_t& value : values) {
+    const size_t comma = list.find(',');
+    const std::string_view text = list.substr(0, comma);
+    if (std::from_chars(text.data(), text.data() + text.size(), value, 16).ec != std::errc()) {
+      value = -1;
+    }
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    list = list.substr(comma + 1);
+  }
+  // Only this screen sets a period length. A zero is sent as an empty field.
+  if (values[kPeriodIndex] >= 4 && values[kPeriodIndex] <= 20) {
+    out[nhl3on3::kPeriodLengthSetting] = values[kPeriodIndex];
+    out[nhl3on3::kPowerUpsSetting] = values[kItemsIndex] > 0;
+  }
+  return out;
+}
+
 bool RankedFlags(std::string_view value) {
   return (uint32_t(std::strtoul(std::string(value.substr(0, 12)).c_str(), nullptr, 10)) &
           kRankedSysflag) != 0;
+}
+
+// The host whose invitation the lobby room has not shown yet.
+std::mutex g_invite_mutex;
+std::string g_invite;
+// The host whose invitation the room showed last: the game a YES joins.
+std::string g_invite_host;
+
+// A chat line (tab-separated fields): the lobby server's invitations are lines
+// from the host (send_invite in server/lobby.py).
+void NoteInvite(std::string_view body) {
+  std::string_view text, from;
+  while (!body.empty()) {
+    const size_t end = body.find('\t');
+    const std::string_view field = body.substr(0, end);
+    if (field.starts_with("T=")) {
+      text = field.substr(2);
+    } else if (field.starts_with("N=")) {
+      from = field.substr(2);
+    }
+    body = end == std::string_view::npos ? std::string_view() : body.substr(end + 1);
+  }
+  const auto unquoted = [](std::string_view s) {
+    return s.size() >= 2 && s.front() == '"' && s.back() == '"' ? s.substr(1, s.size() - 2) : s;
+  };
+  from = unquoted(from).substr(0, 15);
+  if (unquoted(text).starts_with("INVITED YOU TO THEIR GAME.") && !from.empty()) {
+    REXLOG_INFO("[lobby] invited by {}", from);
+    std::lock_guard lock(g_invite_mutex);
+    g_invite = from;
+  }
 }
 
 // (caller, socket, buffer, length): each request that puts the game in a new
@@ -1282,6 +1353,7 @@ void NoteLobbySend(const uint8_t* base, uint32_t buffer, uint32_t length) {
   g_ranked_search.store(ranked);
   g_game_consoles.store(0);
   nhl3on3::team_lobby::Reset();
+  nhl3on3::lockstep_relay::OnLobbyGame();
   ClearGamePeers("new lobby game");
   const char* kind = ranked ? "ranked" : "unranked (team play)";
   if (cmd == "gqwk") {
@@ -1309,6 +1381,9 @@ void NoteLobbyRecv(const uint8_t* base, uint32_t buffer, uint32_t received) {
     pending_body = 0;
     const std::string body = "\n" + std::string(reinterpret_cast<const char*>(data), received);
     REXLOG_INFO("[lobby] <- {} {}", pending_cmd, LobbySummary(std::string_view(body).substr(1)));
+    if (std::string_view(pending_cmd).starts_with("+msg")) {
+      NoteInvite(std::string_view(body).substr(1));
+    }
     if (!pending_game) {
       return;
     }
@@ -1323,6 +1398,9 @@ void NoteLobbyRecv(const uint8_t* base, uint32_t buffer, uint32_t received) {
       if (g_ranked_search.exchange(ranked) != ranked) {
         REXLOG_INFO("[mm] lobby game is {}", ranked ? "ranked" : "unranked (team play)");
       }
+    }
+    if (const size_t at = body.find("\nPARAMS="); at != std::string::npos) {
+      nhl3on3::SetSessionSettings(SessionSettings(std::string_view(body).substr(at + 8)));
     }
     return;
   }
@@ -2590,6 +2668,19 @@ std::vector<uint32_t> Nhl3on3GamePeers() {
   return g_game_peers;
 }
 
+std::string Nhl3on3TakeInvite() {
+  std::lock_guard lock(g_invite_mutex);
+  if (!g_invite.empty()) {
+    g_invite_host = g_invite;
+  }
+  return std::exchange(g_invite, {});
+}
+
+std::string Nhl3on3InviteHost() {
+  std::lock_guard lock(g_invite_mutex);
+  return g_invite_host;
+}
+
 bool Nhl3on3RankedSearch() {
   return g_ranked_search.load();
 }
@@ -2601,6 +2692,10 @@ int Nhl3on3GameConsoles() {
 bool Nhl3on3TunnelActive() {
   State();
   return TunnelActive();
+}
+
+uint32_t Nhl3on3TunnelServerVersion() {
+  return g_tunnel.server_version.load();
 }
 
 bool Nhl3on3TunnelFellBack() {

@@ -12,7 +12,7 @@
 // the SDK's window. The SDK runs with its null GPU driver meanwhile: guest
 // timing, fences and interrupts, nothing drawn.
 //
-// native_renderer = false (default) leaves the SDK's own renderer in charge.
+// legacy_renderer = true leaves the SDK's own renderer in charge.
 
 namespace nhl3on3::native {
 

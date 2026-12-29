@@ -221,8 +221,9 @@ def patch_select_teams(apt_bytes, const_bytes):
       not ready); guest controllers behave as before.
     - custom_UpdateUserAttributes puts player i in panel AWAY_INDEX ^ side(i)
       and that panel shows every player on the side, joined with ', '. Side 0
-      (the host's by default) plays as the away (blue, left) team, whose
-      panel is AWAY_INDEX; HOME_INDEX is only swapped by online league code.
+      plays as the away (blue, left) team, whose panel is AWAY_INDEX; side 1
+      (the host's by default, and always with two consoles) is home.
+      HOME_INDEX is only swapped by online league code.
     - every 250 ms a timer tells the client the player names and the local
       index, and redraws both panels' names, so other consoles' picks show.
     - Ready: stock code marks a panel ready by host / client (the host's
@@ -762,8 +763,17 @@ def patch_lobby_room(apt_bytes, const_bytes):
     gets Online.MATCH_TYPE_UNRANKED (1) instead, the team play session the
     main menu's CREATE SESSION makes and Y searches for. Also recolors the
     pale text (patch_online_text_color).
+
+    An invitation arrives as a chat line. onMsgListUpdated, which runs for
+    each one, now calls showKickedPopup (nobody is kicked from the lobby
+    server's room), whose body asks the client for a waiting invitation
+    (GetControllerLogin(190)) and, if there is one, shows it in a YES / NO
+    popup. YES runs createLoungeUserset, which only ran when joining an EA
+    lounge's userset failed (the lobby server has no lounges); its body now
+    joins the inviting host's game (GetControllerLogin(191)).
     """
     data = bytearray(patch_online_text_color(apt_bytes, const_bytes)[0])
+    consts = bytearray(const_bytes)
     apt = apt_dis.Apt(apt_bytes, const_bytes)
     pool_at, set_at, type_at = 0x4538, 0x46B5, 0x640A
     pool = frame_pool(apt, pool_at)
@@ -774,8 +784,48 @@ def patch_lobby_room(apt_bytes, const_bytes):
     expect(data, type_at, f"b902a3{pool_index(pool, 'm_iRoomGameType'):04x}4e")
     data[type_at:type_at + 6] = bytes([0xB5, 1, SIMPLE["pushTrue"], SIMPLE["pop"],
                                        SIMPLE["pushTrue"], SIMPLE["pop"]])
-    return bytes(data), [(set_at - 0x10, set_at + 0x10), (type_at - 0x10, type_at + 0x20)], \
-        pool_at
+    adaptor = "[Room] got matchup event: "
+    rename_pool_string(consts, apt, pool_at, "[Room] got event: ", "GetControllerLogin")
+    rename_pool_string(consts, apt, pool_at, adaptor, "OSDK_GameSetupAdaptor")
+    pool = frame_pool(apt_dis.Apt(bytes(data), bytes(consts)), pool_at)
+    line_at, line_end, popup_at, popup_end = 0x55F4, 0x55FA, 0x5AA0, 0x5B06
+    join_at, join_end = 0x6950, 0x69D6
+    expect(data, line_at, "a2eeb9014726")
+    expect(data, popup_at - 0x1D, "8e")
+    fields = [("strId", ("pushConst", "ROOM_POPUP")), ("popupType", ("pushConst", "w")),
+              ("title", ("pushConst", "")), ("message", ("pushRegister", 3)),
+              ("nButtons", ("pushByte", 2)), ("defaultBtn", ("pushZero",)),
+              ("btnLabel0", ("pushConst", "OSDK_YES")),
+              ("callbackFunction0", ("pushConst", "createLoungeUserset")),
+              ("btnLabel1", ("pushConst", "OSDK_NO")), ("callbackFunction1", ("pushNull",))]
+    assemble(data, [
+        # In place of a trace; the wide push of 0 keeps its size.
+        Chunk(line_at, line_end, [("pushByte", 0), ("callNamedFuncPop", "showKickedPopup"),
+                                  ("pushZero",), ("pop",)]),
+        Chunk(popup_at, popup_end, [
+            ("pushShort", 190), ("pushOne",), ("pushConst", "OSDK_GameSetupAdaptor"),
+            ("getVariable",), ("pushConst", "GetControllerLogin"), ("callMethod",),
+            ("storeRegister", 3), ("pop",),
+            ("pushRegister", 3), ("pushConst", ""), ("equals2",), ("branchIfTrue", popup_end),
+            ("pushConst", "ROOM_POPUP"), ("pushOne",), ("pushRegister", 1),
+            ("getNamedMember", "gStdPopup"), ("callNamedMethodPop", "deletePopup"),
+            *[ins for name, value in fields for ins in (
+                ("pushConst", name), value,
+                *([("getVariable",)] if name == "callbackFunction0" else []))],
+            ("pushByte", len(fields)), ("initObject",),
+            ("pushOne",), ("pushRegister", 1), ("getNamedMember", "gStdPopup"),
+            ("callNamedMethodPop", "showByObj"),
+        ]),
+        Chunk(join_at, join_end, [
+            ("pushShort", 191), ("pushOne",), ("pushConst", "OSDK_GameSetupAdaptor"),
+            ("getVariable",), ("pushConst", "GetControllerLogin"), ("callMethod",),
+            ("pushOne",), ("pushValueOfVar", "OSDK_MatchupAdaptor"),
+            ("pushConst", "JoinUsersSession"), ("callMethodPop",),
+        ]),
+    ], pool)
+    return bytes(data), [(set_at - 0x10, set_at + 0x10), (type_at - 0x10, type_at + 0x20),
+                         (line_at, line_end), (popup_at, popup_end),
+                         (join_at, join_end)], pool_at, bytes(consts)
 
 
 # Sports07_Toggle writes textColor 0 for the enabled / highlighted / unhighlighted
@@ -810,128 +860,170 @@ def patch_stdcontrols(apt_bytes, const_bytes):
     return bytes(data), [], None
 
 
-# createcoop's _initOptionToggle reads SessionParameter.<name>. This arcade
-# build's SessionParameter only has eSpeed / ePowerUps / eArcadeScore, so every
-# versus row is created with option = undefined and setLabel wipes the text.
-# The trace strings below are overwritten with the row titles (they only feed
-# trace). Body of _initOptionToggle, original apt.
-CREATE_SESSION_ROWS = (
-    ("tglGameSpeed", "GAME SPEED", "createcoop_custom.as:: custom_PreInitScreen()"),
-    ("tglPeriodLength", "PERIOD LENGTH", "createcoop_custom.as:: custom_PostInitScreen()"),
-    ("tglRules", "RULES", "createcoop_custom.as:: custom_SetControlReferences()"),
-    ("tglInjuries", "INJURIES", "updateMenuAndTickerHelp: m_bCreatingGame = "),
-    ("tglFighting", "FIGHTING", "custom_PostOnExitScreen: m_bCreatingGame = "),
-    ("tglPenalties", "PENALTIES", ", isAllowedToRestoreDefaults = "),
-    ("tglCreatedPlays", "CREATED PLAYS", ", m_isRestoreShowing = "),
-    ("tglLocation", "LOCATION", ", m_lobbyRoomName = "),
-    ("tglLanguage", "LANGUAGE", "Not reseting states"),
-    ("tglMyTeam", "MY TEAM", "Reseting states"),
-    ("tglOppTeam", "OPPONENT", ", option = "),
+# createcoop, the versus create-session screen, shows two rows. Its script has
+# no spare strings, so trace texts (they only feed trace) are overwritten.
+CREATE_SESSION_POOL = 0xD9C
+CREATE_SESSION_STRINGS = (
+    ("createcoop_custom.as:: custom_PreInitScreen()", "OSDK_GameSetupAdaptor"),
+    ("createcoop_custom.as:: custom_SetControlReferences()", "GetControllerLogin"),
+    ("createcoop_custom.as:: custom_PostInitScreen()", "PERIOD LENGTH"),
+    (", isAllowedToRestoreDefaults = ", "RULES"),
+    ("custom_PostOnExitScreen: m_bCreatingGame = ", "ITEMS ON"),
+    ("updateMenuAndTickerHelp: m_bCreatingGame = ", "ITEMS OFF"),
+    (", m_isRestoreShowing = ", " MINUTES"),
+    ("[createcoop_custom.as::custom_RestorePersistentDefaults]: restoring defaults "
+     "for gametype UNRANKED", "textColor"),
 )
-CREATE_SESSION_BODY = 0x1FD8
-CREATE_SESSION_BODY_END = 0x2139
-
-
-def _label_and_color(reg):
-    """setLabel(title, false) on toggle `reg`, then force both text fields
-    dark. title is on the stack.
-
-    Call arguments are taken last-pushed first, so the localize flag is pushed
-    before the title. Passing them the other way makes the flag the label,
-    which localizes to "*false". An empty help string keeps the ticker from
-    showing "undefined".
-    """
-    return [
-        ("storeRegister", 6), ("pop",),
-        ("pushFalse",), ("pushRegister", 6), ("pushByte", 2),
-        ("pushRegister", reg), ("pushConst", "setLabel"), ("callMethodPop",),
-        ("pushRegister", reg), ("getNamedMember", "txtLabel"),
-        ("pushConst", "textColor"), ("pushLong", 0x202020), ("setMember",),
-        ("pushRegister", reg), ("getNamedMember", "txtField"),
-        ("pushConst", "textColor"), ("pushLong", 0x202020), ("setMember",),
-        ("pushValueOfVar", "arrCustomHelp"), ("pushRegister", reg),
-        ("getNamedMember", "_name"), ("pushConst", ""), ("setMember",),
-        ("pushRegister", reg), ("pushOne",), ("pushRegister", 1),
-        ("getNamedMember", "gFM"), ("callNamedMethodPop", "addItem"),
-    ]
+CREATE_SESSION_ROW_HEIGHT = 24
+# Session values (OSDK GS list) the screen sends; the client applies the last
+# two on every console (SessionSettings in src/nhl3on3_net.cpp).
+GS_SPEED, GS_SCORE, GS_ITEMS, GS_PERIOD = 0, 1, 2, 3
+GAME_MODE_ARCADE = 6
 
 
 def patch_create_session(apt_bytes, const_bytes):
     """createcoop, the ONLINE VERSUS create-session screen.
 
-    Stock _initOptionToggle labels each row from SessionParameter, which this
-    game never defines for the versus rows, so the rows are blank. Game Type
-    is labeled by a different path and is the one line that shows.
+    Stock: NHL 09's rows (max DNF, skill level, speed, period length, rules,
+    injuries, fighting, penalties, created plays, location, language, teams).
+    This game defines data for none of the versus ones and uses none of them.
 
-    Patched: the toggle name selects a literal title (GAME SPEED, PERIOD
-    LENGTH, ...), drawn without localization, in dark grey, and the row joins
-    the focus list. Also recolors the screen's pale text.
+    Patched: only PERIOD LENGTH (4 to 20 minutes) and RULES (items on or off)
+    are shown and can be selected. The others stay as hidden controls, because
+    the rest of the script reads them. The session is created with the values
+    of the arcade screen (speed 1, first to 10) plus the two rows'.
     """
     data = bytearray(patch_online_text_color(apt_bytes, const_bytes)[0])
     consts = bytearray(const_bytes)
     apt = apt_dis.Apt(apt_bytes, const_bytes)
-    pool_at = 0xD9C
-    for _name, title, trace in CREATE_SESSION_ROWS:
-        rename_pool_string(consts, apt, pool_at, trace, title)
-    rename_pool_string(
-        consts, apt, pool_at,
-        "[createcoop_custom.as::custom_RestorePersistentDefaults]: restoring defaults "
-        "for gametype UNRANKED",
-        "textColor")
+    pool_at = CREATE_SESSION_POOL
+    for trace, text in CREATE_SESSION_STRINGS:
+        rename_pool_string(consts, apt, pool_at, trace, text)
     pool = frame_pool(apt_dis.Apt(bytes(data), bytes(consts)), pool_at)
-    code = [
-        ("pushValueOfVar", "mcInviteGroup"), ("pushRegister", 7), ("getMember",),
-        ("storeRegister", 5), ("pop",),
-        ("pushValueOfVar", "mcCreateGroup"), ("pushRegister", 7), ("getMember",),
-        ("storeRegister", 4), ("pop",),
+
+    # custom_PreInitScreen, up to its team rows' data. Register 1 is _global.
+    hide = []
+    for k, group in enumerate(("mcCreateGroup", "mcInviteGroup")):
+        item = [("pushValueOfVar", group), ("pushRegister", 2), ("getMember",)]
+        hide += [
+            ("pushValueOfVar", group), ("enumerate2",),
+            ("label", f"next{k}"), ("storeRegister", 0), ("pushNull",), ("equals2",),
+            ("branchIfTrue", f"done{k}"),
+            ("pushRegister", 0), ("storeRegister", 2), ("pop",),
+            ("pushValueOfVar", "TOGGLE_OFFSET"), ("pushValueOfVar", "TOGGLE_WIDTH"),
+            ("pushByte", 2), *item, ("callNamedMethodPop", "setWidth"),
+            ("pushValueOfVar", "custom_SetHelpText"), ("pushOne",), *item,
+            ("callNamedMethodPop", "setOnFocus"),
+            *item, ("pushConst", "_visible"), ("pushFalse",), ("setMember",),
+            ("jump", f"next{k}"),
+            ("label", f"done{k}"),
+        ]
+    row = CREATE_SESSION_ROW_HEIGHT
+    setup = hide + [
+        ("pushZero",), ("pushRegister", 1), ("getNamedMember", "gFM"),
+        ("callNamedMethodPop", "clearAllItems"),
+        ("pushZero",), ("pushConst", "tglPeriodLength"), ("pushByte", 2),
+        ("callNamedFuncPop", "_initOptionToggle"),
+        ("pushByte", row), ("pushConst", "tglRules"), ("pushByte", 2),
+        ("callNamedFuncPop", "_initOptionToggle"),
     ]
-    for _name, title, _trace in reversed(CREATE_SESSION_ROWS):
-        code.append(("pushConst", title))
-    code += [("pushByte", len(CREATE_SESSION_ROWS)), ("initArray",),
-             ("storeRegister", 0), ("pop",)]
-    for name, _title, _trace in reversed(CREATE_SESSION_ROWS):
-        code.append(("pushConst", name))
-    code += [("pushByte", len(CREATE_SESSION_ROWS)), ("initArray",),
-             ("storeRegister", 2), ("pop",),
-             ("pushZero",), ("storeRegister", 3), ("pop",),
-             ("label", "loop"),
-             ("pushRegister", 3), ("pushByte", len(CREATE_SESSION_ROWS)), ("less2",),
-             ("not",), ("branchIfTrue", "done"),
-             ("pushRegister", 2), ("pushRegister", 3), ("getMember",),
-             ("pushRegister", 7), ("equals2",),
-             ("not",), ("branchIfTrue", "next"),
-             ("pushRegister", 0), ("pushRegister", 3), ("getMember",)]
-    code += _label_and_color(4)
-    code += [("pushRegister", 0), ("pushRegister", 3), ("getMember",)]
-    code += _label_and_color(5)
-    code += [("return",),
-             ("label", "next"),
-             ("pushRegister", 3), ("increment",), ("storeRegister", 3), ("pop",),
-             ("jump", "loop"),
-             ("label", "done"),
-             ("return",)]
-    assemble(data, [Chunk(CREATE_SESSION_BODY, CREATE_SESSION_BODY_END, code)], pool)
-    # Back (localEventHandler -> StartSaveFlow -> goBackScreen) runs
-    # custom_PostOnExitScreen while the screen change is still in progress.
-    # With no lobby room — the path from quick match's "no opponent" dialog,
-    # Create Session — that resets the flow and calls gExitGameFlow, which
-    # drops the GAME critical section and starts a menu transition on top of
-    # the one goBackScreen is already doing. The two never finish and the
-    # game stops drawing. Leave the flow alone unless the screen underneath
-    # is the blank root, which is actually leaving online. r2 is "room name
-    # is set", r4 is "previous screen is custom match", r3 is "previous
-    # screen is blank". The reset block at 0x1AB4 is unchanged.
-    # 31 bytes, ending on the jump so nothing is left to fall through. Branches
-    # leave to 0x1ADE (the code after gExitGameFlow); the jump enters the
-    # original reset block.
-    assemble(data, [Chunk(0x1A95, 0x1AB4, [
-        ("pushRegister", 2), ("branchIfTrue", 0x1ADE),
-        ("pushRegister", 4), ("branchIfTrue", 0x1ADE),
-        ("pushRegister", 3), ("not",), ("branchIfTrue", 0x1ADE),
-        ("jump", 0x1AB4),
-    ])], pool)
-    return bytes(data), [(CREATE_SESSION_BODY, CREATE_SESSION_BODY_END),
-                         (0x1A95, 0x1AE0)], pool_at, bytes(consts)
+
+    # _initOptionToggle(toggleName: 7, y below the first row: 3), for the
+    # toggle of that name in both groups (one of which is shown).
+    dark = ("pushLong", ONLINE_DARK_TEXT)
+    toggle = [
+        ("pushZero",), ("storeRegister", 5), ("pop",),
+        ("label", "group"),
+        ("pushValueOfVar", "mcCreateGroup"), ("storeRegister", 6), ("pop",),
+        ("pushRegister", 5), ("not",), ("branchIfTrue", "first"),
+        ("pushValueOfVar", "mcInviteGroup"), ("storeRegister", 6), ("pop",),
+        ("label", "first"),
+        ("pushRegister", 6), ("pushRegister", 7), ("getMember",), ("storeRegister", 4), ("pop",),
+        ("pushFalse",), ("pushOne",), ("pushRegister", 4), ("callNamedMethodPop", "setLocalize"),
+        ("pushRegister", 4), ("pushConst", "_visible"), ("pushTrue",), ("setMember",),
+        ("pushRegister", 4), ("pushConst", "_y"),
+        ("pushRegister", 6), ("getNamedMember", "tglGameType"), ("getNamedMember", "_y"),
+        ("pushRegister", 3), ("add2",), ("setMember",),
+        # The flag last-pushed first, so it is pushed before the label.
+        ("pushFalse",),
+        ("pushRegister", 3), ("branchIfTrue", "rules"),
+        ("pushConst", "PERIOD LENGTH"), ("pushByte", 2), ("pushRegister", 4),
+        ("pushConst", "setLabel"), ("callMethodPop",),
+        ("pushByte", 4), ("storeRegister", 2), ("pop",),
+        ("label", "minutes"),
+        ("pushRegister", 2),
+        ("pushRegister", 2), ("pushConst", " MINUTES"), ("add2",),
+        ("pushByte", 2), ("pushRegister", 4), ("pushConst", "addDataItem"), ("callMethodPop",),
+        ("pushRegister", 2), ("increment",), ("storeRegister", 2), ("pop",),
+        ("pushRegister", 2), ("pushByte", 21), ("less2",), ("branchIfTrue", "minutes"),
+        *lobby_call([("pushShort", 180)]), ("toNumber",),
+        ("jump", "value"),
+        ("label", "rules"),
+        ("pushConst", "RULES"), ("pushByte", 2), ("pushRegister", 4),
+        ("pushConst", "setLabel"), ("callMethodPop",),
+        ("pushZero",), ("pushOne",), ("pushByte", 2), ("initArray",),
+        ("pushConst", "ITEMS OFF"), ("pushConst", "ITEMS ON"), ("pushByte", 2), ("initArray",),
+        ("pushByte", 2), ("pushRegister", 4), ("callNamedMethodPop", "setData"),
+        ("pushOne",),
+        ("label", "value"),
+        ("pushOne",), ("pushRegister", 4), ("callNamedMethodPop", "setValue"),
+        ("pushRegister", 4), ("getNamedMember", "txtLabel"), ("pushConst", "textColor"), dark,
+        ("setMember",),
+        ("pushRegister", 4), ("getNamedMember", "txtField"), ("pushConst", "textColor"), dark,
+        ("setMember",),
+        ("pushValueOfVar", "arrCustomHelp"), ("pushRegister", 4), ("getNamedMember", "_name"),
+        ("pushConst", ""), ("setMember",),
+        ("pushRegister", 4), ("pushOne",), ("pushRegister", 1), ("getNamedMember", "gFM"),
+        ("callNamedMethodPop", "addItem"),
+        ("pushRegister", 5), ("increment",), ("storeRegister", 5), ("pop",),
+        ("pushRegister", 5), ("pushByte", 2), ("less2",), ("branchIfTrue", "group"),
+    ]
+
+    # custom_CreateCriteria: the game mode, and the session's own values.
+    # The mode's constant is not in the pool; the padding keeps the size.
+    mode = [("pushByte", GAME_MODE_ARCADE), *[("pushZero",), ("pop",)] * 2]
+
+    def value_of(name):
+        return [("pushZero",), ("pushValueOfVar", "m_currentGroup"), ("getNamedMember", name),
+                ("pushConst", "getValue"), ("callMethod",)]
+
+    criteria = []
+    for value, index in (([("pushOne",)], GS_SPEED), ([("pushByte", 10)], GS_SCORE),
+                         (value_of("tglRules"), GS_ITEMS),
+                         (value_of("tglPeriodLength"), GS_PERIOD)):
+        criteria += value + [("pushByte", index), ("pushByte", 2),
+                             ("callNamedFuncPop", "setMatchupValue")]
+
+    chunks = [
+        Chunk(0x164C, 0x184F, setup),
+        Chunk(0x1EA4, 0x1EAA, mode),
+        Chunk(0x1EF8, 0x1F76, criteria),
+        Chunk(0x1FD8, 0x2139, toggle),
+        # restoreSettings would clear every row the screen never saved.
+        Chunk(0x1D04, 0x1D7C, []),
+        # StartSaveFlow: no offer to save the settings to EA's server.
+        Chunk(0x33ED, 0x3411, [], then=0x342C),
+        # RESTORE DEFAULTS is only offered for the hidden rows.
+        Chunk(0x28E6, 0x28E9, [("pushFalse",), ("pushZero",), ("pop",)]),
+        # Values kept from another session of the screen: not for these rows.
+        *disable_calls(data, ((0x23B8, "b23a"), (0x23C4, "b23a")), pool, "ITEMS OFF"),
+    ]
+    assemble(data, chunks, pool)
+    return (bytes(data), [(c.start, c.end) for c in chunks[:4]], pool_at, bytes(consts))
+
+
+def patch_screen_paths(apt_bytes, const_bytes):
+    """fe/ion/main, which maps screen ids to files. ONLINE TEAM PLAY's CREATE
+    SESSION opens createarcade; it now opens the versus one (createcoop, see
+    patch_create_session), so every session is created with the same rows."""
+    consts = bytearray(const_bytes)
+    old = b"game/screens/online/session/createarcade\0"
+    new = b"game/screens/online/session/createcoop\0"
+    if consts.count(old) != 1:
+        raise ValueError("createarcade path not found")
+    at = consts.index(old)
+    consts[at:at + len(new)] = new
+    return bytes(apt_bytes), [], None, bytes(consts)
 
 
 # (archive entry, nested entry of the .apt, nested entry of the .const, patch)
@@ -952,6 +1044,7 @@ PATCHES = [
       for name in ("custom_nconsole", "customarcade", "customcoop", "customshootout",
                    "create_nconsole", "createshootout")),
     ("fe/ion/game/screens/online/session/createcoop.big", "0", "1", patch_create_session),
+    ("fe/ion/main.big", "0", "1", patch_screen_paths),
 ]
 
 # --- Archive rebuild ---------------------------------------------------------

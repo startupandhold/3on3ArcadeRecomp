@@ -7,6 +7,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "nhl3on3_chat_keyboard.h"
 #include "nhl3on3_config.h"
 #include "nhl3on3_guest.h"
+#include "nhl3on3_ui.h"
 
 namespace {
 
@@ -76,6 +78,15 @@ void Parse(Renames& r, const std::string& spec) {
   r.text.emplace("RETURN TO GAME LIBRARY", "QUIT GAME");
 }
 
+// The guest copy of `text`, made once. Caller holds r.mutex.
+uint32_t GuestCopyLocked(Renames& r, const std::string& text) {
+  uint32_t& address = r.guest[text];
+  if (!address) {
+    address = nhl3on3::AllocGuestString(text.c_str(), uint32_t(text.size() + 1));
+  }
+  return address;
+}
+
 // Returns the guest address of the replacement for `text`, or 0. Trailing
 // line breaks (some menu items end in one) are matched loosely and kept.
 uint32_t FindReplacement(const std::string& text) {
@@ -92,11 +103,13 @@ uint32_t FindReplacement(const std::string& text) {
     return 0;
   }
   const std::string replacement = it->second + text.substr(trimmed);
-  auto& address = r.guest[replacement];
-  if (!address) {
-    address = nhl3on3::AllocGuestString(replacement.c_str(), uint32_t(replacement.size() + 1));
-  }
-  return address;
+  return GuestCopyLocked(r, replacement);
+}
+
+uint32_t GuestCopy(const std::string& text) {
+  Renames& r = GetRenames();
+  std::lock_guard lock(r.mutex);
+  return GuestCopyLocked(r, text);
 }
 
 // Original data pointers swapped out, keyed by the native's stack pointer.
@@ -116,7 +129,15 @@ void AfterLookup(uint32_t sp) {
   if (NHL3_CFG(log_ui_text)) {
     REXLOG_INFO("[ui] localized '{}'", text);
   }
-  if (const uint32_t replacement = FindReplacement(text)) {
+  // Text of our own a script hands over (nhl3on3::kLiteralText): not a string
+  // id, so the lookup gives it back marked as missing ("*id").
+  uint32_t replacement = 0;
+  if (text.starts_with('*') && std::string_view(text).substr(1).starts_with(nhl3on3::kLiteralText)) {
+    replacement = GuestCopy(text.substr(1 + nhl3on3::kLiteralText.size()));
+  } else {
+    replacement = FindReplacement(text);
+  }
+  if (replacement) {
     t_swapped.emplace_back(sp, data);
     Store32(base, field, replacement);
     if (NHL3_CFG(log_ui_text)) {
@@ -185,6 +206,20 @@ REX_HOOK_RAW(sub_829CBE38) {
 // logged instead, and passed to the chat keyboard.
 namespace {
 thread_local bool g_in_ui_trace = false;
+std::atomic<bool> g_menu_open{false};
+
+// The screen manager reports each screen it opens; "blank" is what is up
+// while playing.
+void NoteScreen(std::string_view text) {
+  constexpr std::string_view kChange = "Changing screen to: ";
+  if (text.starts_with(kChange)) {
+    g_menu_open.store(!text.substr(kChange.size()).starts_with("game/screens/blank"));
+  }
+}
+}  // namespace
+
+bool nhl3on3::MenuOpen() {
+  return g_menu_open.load(std::memory_order_relaxed);
 }
 
 REX_EXTERN(__imp__sub_82C11FD8);
@@ -209,6 +244,7 @@ REX_HOOK_RAW(sub_82C00AA0) {
     const char* chars = reinterpret_cast<const char*>(base + object + 8);
     const std::string_view text(chars, strnlen(chars, 512));
     nhl3on3::chat_keyboard::NoteUiTrace(text);
+    NoteScreen(text);
     if (NHL3_CFG(log_ui_trace)) {
       REXLOG_INFO("[ui] trace: {}", text);
     }
