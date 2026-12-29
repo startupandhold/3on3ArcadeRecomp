@@ -100,8 +100,8 @@ const std::vector<Setting> kSettings = {
     {"Game", "mnk_mode", "Keyboard as controller", Kind::Bool, Toml::Bool, "false", {}},
 
     {"VR", "vr", "VR headset (OpenXR)", Kind::Bool, Toml::Bool, "false", {},
-     "Matches in 3D on a tabletop rink, menus on a virtual screen.\nNeeds an OpenXR runtime "
-     "(Virtual Desktop VDXR, SteamVR, Oculus) and runs at 120 FPS (60 per eye)."},
+     "Matches on a table rink you can walk around, menus on a virtual screen. Windows only.\n"
+     "Needs an OpenXR runtime (Virtual Desktop VDXR, SteamVR, Oculus). Press both sticks or F9 to recenter."},
 
     {"Online", "online", "Online play", Kind::Bool, Toml::Bool, "false", {}},
     {"Online", "online_gamertag", "Gamertag", Kind::Text, Toml::String, "", {},

@@ -200,27 +200,27 @@ class Config : public rex::SettingOwner {
 
   // "NHL3on3/VR"
   REX_SETTING(bool, vr, false,
-        "Play in a VR headset through OpenXR (Windows): matches in 3D on a "
-        "tabletop rink, menus on a virtual screen. Needs an OpenXR runtime "
-        "(Virtual Desktop's VDXR, SteamVR or Oculus) and about 120 FPS: each eye "
-        "gets every other frame",
+        "Play in a VR headset through OpenXR (Windows, native renderer): the rink stands on a table "
+        "in your room and you can walk around it, menus are on a virtual screen. Needs an OpenXR "
+        "runtime (Virtual Desktop's VDXR, SteamVR or Oculus)",
                kRequiresRestart);
-  REX_SETTING(f64, vr_scale, 0.01,
-        "Size of the rink: metres per game unit (at 0.01 the rink is roughly "
-        "a metre long)");
-  REX_SETTING(f64, vr_table_distance, 0.75,
-        "How far in front of you the centre of the rink is, in metres");
-  REX_SETTING(f64, vr_table_height, 0.5,
-        "How far below your eyes the ice is, in metres");
+  REX_SETTING(f64, vr_scale, 0.025,
+        "Size of the rink: metres per game unit (at 0.025 the rink is 1.2 metres long)");
+  REX_SETTING(f64, vr_table_distance, 0.95,
+        "How far in front of you the centre of the rink is put, in metres");
+  REX_SETTING(f64, vr_table_height, 0.45,
+        "How far below your eyes the ice is put, in metres");
+  REX_SETTING(bool, vr_show_arena, false,
+        "Show the stands and the roof around the rink too");
+  REX_SETTING(f64, vr_resolution, 1.0,
+        "Resolution of each eye as a multiple of what the headset asks for (0.3-2)",
+               kRequiresRestart);
   REX_SETTING(f64, vr_screen_distance, 2.0,
         "Distance to the virtual screen for menus, in metres");
   REX_SETTING(f64, vr_screen_width, 2.4,
         "Width of the virtual screen for menus, in metres");
-  REX_SETTING(f64, vr_hud_scale, 0.5,
-        "Width of the in-match HUD as a fraction of the view");
-  REX_SETTING(i32, vr_frame_lag, 1,
-        "How many frames after its camera is set the game shows a frame (0-2). "
-        "Wrong, the rink swims as you move your head; F9 cycles it while playing");
+  REX_SETTING(f64, vr_hud_width, 1.6,
+        "Width of the panel over the rink with the pause menu, in metres");
 
   // "NHL3on3/Display"
   REX_SETTING(bool, legacy_renderer, false,

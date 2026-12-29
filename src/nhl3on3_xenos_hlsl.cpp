@@ -49,6 +49,8 @@ ShaderInfo AnalyzeShader(bool vertex, const uint32_t* dwords, size_t count, bool
 
 namespace {
 
+bool g_view_shaders = false;  // see SetViewShaders
+
 using namespace rex::gpu;
 namespace ucode = rex::xenos::ucode;
 
@@ -132,6 +134,7 @@ class HlslTranslator final : public ShaderTranslator {
     const Shader& shader = GetCurrentShader();
     std::string out = kPrelude;
     out += "cbuffer XC : register(b0) { float4 fc[256]; uint4 bc[2]; uint4 lc[8]; float4 vp[2]; uint4 gm; float4 rs; float4 cp; };\n";
+    if (vs && g_view_shaders) out += "cbuffer VW : register(b1) { float4 vm[4]; float4 vc[6]; float4 vf; };\n";
     // gm: four bits for each texture, the components that are stored in the console's gamma, a curve
     // of four straight lines.
     out += "float4 xgamma(float4 c, uint slot) {\n"
@@ -171,7 +174,8 @@ class HlslTranslator final : public ShaderTranslator {
           out += "  float4 i" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + ";\n";
         }
       }
-      out += "  float cut : SV_ClipDistance0;\n";
+      out += g_view_shaders ? "  float4 cut : SV_ClipDistance0;\n  float3 cut2 : SV_ClipDistance1;\n"
+                            : "  float cut : SV_ClipDistance0;\n";
     } else {
       for (uint32_t i = 0; i < 4; ++i) {
         if (result.color_targets & (1u << i)) {
@@ -219,9 +223,16 @@ class HlslTranslator final : public ShaderTranslator {
     if (vs) {
       // Positions the guest does not transform with the viewport are in pixels.
       out += "  if (vp[1].x != 0) o_pos.xy = (o_pos.xy - vp[0].zw) / vp[0].xy;\n";
-      out += "  o_.cut = dot(cp, o_pos);\n";  // the top-down camera's roof; zeros keep everything
       // Direct3D 9 pixel centers are at whole numbers: half a pixel to the right and down.
-      out += "  o_pos.xy += rs.xy * o_pos.w;\n";
+      if (g_view_shaders) {
+        out += "  o_.cut = float4(dot(cp, o_pos), dot(vc[0], o_pos), dot(vc[1], o_pos), dot(vc[2], o_pos));\n"
+               "  o_.cut2 = float3(dot(vc[3], o_pos), dot(vc[4], o_pos), dot(vc[5], o_pos));\n"
+               "  o_pos = float4(dot(vm[0], o_pos), dot(vm[1], o_pos), dot(vm[2], o_pos), dot(vm[3], o_pos));\n"
+               "  o_pos.xy += rs.xy * o_pos.w * vf.x;\n";
+      } else {
+        out += "  o_.cut = dot(cp, o_pos);\n";  // the top-down camera's roof; zeros keep everything
+        out += "  o_pos.xy += rs.xy * o_pos.w;\n";
+      }
       out += "  o_.pos = o_pos;\n";
       for (uint32_t i = 0; i < 16; ++i) {
         if (interp & (1u << i)) {
@@ -1079,6 +1090,8 @@ bool RunGuarded(void (*fn)(void*), void* context) {
 #endif
 }
 }  // namespace
+
+void SetViewShaders(bool on) { g_view_shaders = on; }
 
 TranslatedShader TranslateShader(bool vertex, const uint32_t* dwords, size_t count,
                                  bool guest_endian, uint32_t interpolator_mask) {

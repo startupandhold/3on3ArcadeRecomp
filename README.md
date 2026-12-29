@@ -247,7 +247,7 @@ play.
 The project builds against ReXGlue SDK 0.14.0-dev (nightly `1067d550`). It starts and reaches the title screen on Windows. The SDK moved to modular DLLs and a settings registry, so some features are not ported yet:
 
 - **Ultrawide / portrait output and the Top-down camera**: these need the native renderer, which is the default. With `legacy_renderer = true` (the SDK's own renderer) the output stays 16:9 and a warning is logged.
-- **VR (OpenXR)**: stubbed off for the same reason.
+- **VR (OpenXR)**: works again, on Windows with the native renderer on Direct3D 12. Set `vr = true` and start the OpenXR runtime first. The rink stands in the room like a bubble hockey table that you can walk around, and stick up is always away from you. Press both sticks (or F9) to put the table in front of you again. Hold both and move the left stick to change its size, or the right stick to change its height. The other `vr_` settings are in `nhl3on3.toml`.
 - **Online play**: works again. The SDK no longer exposes the native socket behind a guest socket handle, so the game link uses UDP sockets of its own. Releases v0.5.0 to v0.5.7 reach the lobby but not the opponent, so both players need a newer one.
 - **Linux build and launcher**: rebuilt against 0.14 for desktop Linux and
   Steam Deck.

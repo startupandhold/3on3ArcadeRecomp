@@ -467,7 +467,7 @@ class VulkanDevice final : public Device {
     if (count) vkCmdClearAttachments(frames_[index_].main, count, parts, 1, &rect);
   }
 
-  void Draw(const DrawCall& call) override {
+  void Draw(DrawCall& call) override {
     if (!target_ || call.width <= 0 || call.height <= 0) return;
     Frame& frame = frames_[index_];
     const VkDescriptorSet set = AllocateSet(frame);

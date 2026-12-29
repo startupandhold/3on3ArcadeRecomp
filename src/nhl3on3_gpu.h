@@ -119,6 +119,9 @@ struct DrawCall {
   Pipeline* pipeline = nullptr;
   size_t vs_constants = 0, ps_constants = 0;  // offsets in the frame's upload memory
   size_t constants_size = 0;
+  size_t view_constants = SIZE_MAX;  // b1 of vertex shaders with SetViewShaders (Direct3D 12)
+  bool bind_only = false;  // make the bindings but do not draw (Direct3D 12)
+  uint64_t table = 0;  // set by Draw: the bindings, for drawing the same call again in this frame
   struct {
     bool used = false, cube = false;
     const Texture* texture = nullptr;  // null: white, or a gray cube
@@ -170,7 +173,7 @@ class Device {
 
   virtual void SetTarget(RenderTarget& target) = 0;
   virtual void Clear(RenderTarget& target, const ClearCall& call) = 0;  // the target that is set
-  virtual void Draw(const DrawCall& call) = 0;
+  virtual void Draw(DrawCall& call) = 0;
   virtual void CopyTarget(RenderTarget& from, Texture& to, const CopyCall& call) = 0;  // same size
 
   // These three may be called from any thread.
@@ -187,6 +190,10 @@ class Device {
   // Shows `front` letterboxed in the window (null: black) and ends the frame. False: device lost.
   virtual bool Present(const Texture* front, uint32_t window_width, uint32_t window_height, PresentMode mode) = 0;
   virtual void WaitIdle() = 0;
+  // Direct3D 12 only, null elsewhere: ID3D12Device*, ID3D12CommandQueue* and a texture's ID3D12Resource*.
+  virtual void* NativeDevice() const { return nullptr; }
+  virtual void* NativeQueue() const { return nullptr; }
+  virtual void* NativeTexture(const Texture&) const { return nullptr; }
   // Whether PipelineDesc::alpha_test makes a difference.
   virtual bool SplitsAlphaTest() const { return false; }
   // For NHL3_PERF: how long the GPU worked on the last frame that is done (0: not measured), and of the

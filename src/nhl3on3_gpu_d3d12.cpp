@@ -423,30 +423,40 @@ class D3D12Device final : public Device {
     }
   }
 
-  void Draw(const DrawCall& call) override {
+  void* NativeDevice() const override { return device_.Get(); }
+  void* NativeQueue() const override { return queue_.Get(); }
+  void* NativeTexture(const Texture& texture) const override { return static_cast<const D3D12Texture&>(texture).resource.Get(); }
+
+  void Draw(DrawCall& call) override {
     Frame& frame = frames_[index_];
     const D3D12_GPU_DESCRIPTOR_HANDLE samplers = SamplerTable(call.samplers);
-    if (frame.descriptors + kTableSize > kDescriptorsPerFrame || !samplers.ptr) return;
-    // Textures, then vertex buffers: the table with nothing bound, then what is used.
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = frame.views->GetCPUDescriptorHandleForHeapStart();
-    D3D12_GPU_DESCRIPTOR_HANDLE gpu = frame.views->GetGPUDescriptorHandleForHeapStart();
-    cpu.ptr += SIZE_T(frame.descriptors) * srv_size_;
-    gpu.ptr += UINT64(frame.descriptors) * srv_size_;
-    frame.descriptors += kTableSize;
-    device_->CopyDescriptorsSimple(kTableSize, cpu, View(kViews), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    for (UINT i = 0; i < kTextureSlots; ++i) {
-      const auto& slot = call.textures[i];
-      const Texture* texture = slot.texture ? slot.texture : slot.used && slot.cube ? gray_cube_.get() : nullptr;
-      if (texture) CopyView(static_cast<const D3D12Texture*>(texture)->view, cpu, i);
+    if (!samplers.ptr) return;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu{call.table};
+    if (!gpu.ptr) {
+      if (frame.descriptors + kTableSize > kDescriptorsPerFrame) return;
+      // Textures, then vertex buffers: the table with nothing bound, then what is used.
+      D3D12_CPU_DESCRIPTOR_HANDLE cpu = frame.views->GetCPUDescriptorHandleForHeapStart();
+      gpu = frame.views->GetGPUDescriptorHandleForHeapStart();
+      cpu.ptr += SIZE_T(frame.descriptors) * srv_size_;
+      gpu.ptr += UINT64(frame.descriptors) * srv_size_;
+      frame.descriptors += kTableSize;
+      device_->CopyDescriptorsSimple(kTableSize, cpu, View(kViews), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      for (UINT i = 0; i < kTextureSlots; ++i) {
+        const auto& slot = call.textures[i];
+        const Texture* texture = slot.texture ? slot.texture : slot.used && slot.cube ? gray_cube_.get() : nullptr;
+        if (texture) CopyView(static_cast<const D3D12Texture*>(texture)->view, cpu, i);
+      }
+      for (UINT i = 0; i < call.vertex_buffers; ++i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE dest = cpu;
+        dest.ptr += SIZE_T(kTextureSlots + i) * srv_size_;
+        D3D12_SHADER_RESOURCE_VIEW_DESC view = RawBufferView();
+        view.Buffer.FirstElement = call.vertices[i].offset / 4;
+        view.Buffer.NumElements = UINT((call.vertices[i].size + 3) / 4);
+        device_->CreateShaderResourceView(call.vertices[i].kept ? kept_.Get() : frame.upload.Get(), &view, dest);
+      }
+      call.table = gpu.ptr;
     }
-    for (UINT i = 0; i < call.vertex_buffers; ++i) {
-      D3D12_CPU_DESCRIPTOR_HANDLE dest = cpu;
-      dest.ptr += SIZE_T(kTextureSlots + i) * srv_size_;
-      D3D12_SHADER_RESOURCE_VIEW_DESC view = RawBufferView();
-      view.Buffer.FirstElement = call.vertices[i].offset / 4;
-      view.Buffer.NumElements = UINT((call.vertices[i].size + 3) / 4);
-      device_->CreateShaderResourceView(call.vertices[i].kept ? kept_.Get() : frame.upload.Get(), &view, dest);
-    }
+    if (call.bind_only) return;
     if (!list_ready_) {
       ID3D12DescriptorHeap* heaps[] = {frame.views.Get(), frame.samplers.Get()};
       list_->SetDescriptorHeaps(2, heaps);
@@ -465,6 +475,7 @@ class D3D12Device final : public Device {
     const D3D12_GPU_VIRTUAL_ADDRESS upload = frame.upload->GetGPUVirtualAddress();
     list_->SetGraphicsRootConstantBufferView(0, upload + call.vs_constants);
     list_->SetGraphicsRootConstantBufferView(1, upload + call.ps_constants);
+    if (call.view_constants != SIZE_MAX) list_->SetGraphicsRootConstantBufferView(5, upload + call.view_constants);
     list_->SetGraphicsRootDescriptorTable(2, gpu);
     gpu.ptr += UINT64(kTextureSlots) * srv_size_;
     list_->SetGraphicsRootDescriptorTable(3, gpu);
@@ -795,12 +806,12 @@ class D3D12Device final : public Device {
   }
 
   // b0 vertex constants, b0 pixel constants, textures t0-t31 (space0), vertex buffers t0-t3 (space1),
-  // samplers s0-s15.
+  // samplers s0-s15, b1 vertex constants (VR).
   bool MakeRootSignature() {
     const D3D12_DESCRIPTOR_RANGE textures{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kTextureSlots, 0, 0, 0};
     const D3D12_DESCRIPTOR_RANGE vertices{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kVertexBuffers, 0, 1, 0};
     const D3D12_DESCRIPTOR_RANGE samplers{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, kSamplerSlots, 0, 0, 0};
-    D3D12_ROOT_PARAMETER params[5]{};
+    D3D12_ROOT_PARAMETER params[6]{};
     params[0].ParameterType = params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -809,8 +820,11 @@ class D3D12Device final : public Device {
     params[3].DescriptorTable = {1, &vertices};
     params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     params[4].DescriptorTable = {1, &samplers};
+    params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[5].Descriptor.ShaderRegister = 1;
+    params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     D3D12_ROOT_SIGNATURE_DESC desc{};
-    desc.NumParameters = 5;
+    desc.NumParameters = 6;
     desc.pParameters = params;
     ComPtr<ID3DBlob> blob, error;
     return SUCCEEDED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) &&

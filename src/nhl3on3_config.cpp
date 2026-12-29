@@ -16,7 +16,7 @@ Config& GetConfig() {
 const std::vector<FlatName>& FlatNames() {
   static const std::vector<FlatName> names = [] {
     // Releases before the 0.14 SDK kept every setting at the top of nhl3on3.toml.
-    constexpr std::array<std::string_view, 61> kFlatNames = {
+    constexpr std::array<std::string_view, 62> kFlatNames = {
       "aspect_ratio",
       "ultrawide_fov",
       "portrait_camera",
@@ -69,8 +69,9 @@ const std::vector<FlatName>& FlatNames() {
       "vr_table_height",
       "vr_screen_distance",
       "vr_screen_width",
-      "vr_hud_scale",
-      "vr_frame_lag",
+      "vr_hud_width",
+      "vr_show_arena",
+      "vr_resolution",
       "draw_trace",
       "legacy_renderer",
       "native_renderer_api",

@@ -1,39 +1,40 @@
-// VR: OpenXR output with alternate-eye stereo.
-//
-// The game renders one frame at a time, so each frame is drawn for one eye:
-// the match camera takes that eye's tracked pose (nhl3on3_display.cpp), the
-// next frame the other eye's. Three threads are involved:
-//  - game thread: picks the eye at each VdSwap and queues it for the GPU
-//    thread, with the pose the frame is drawn from;
-//  - GPU thread: when the command processor finishes a swap, copies the
-//    presenter's guest output image into that eye's texture (or the menu
-//    screen's, for frames without the match camera);
-//  - XR thread: runs the OpenXR frame loop and draws the latest textures into
-//    the headset swapchains, each with the pose it was drawn from, so the
-//    runtime can reproject it to the current head pose.
-// All GPU work goes to the provider's direct queue, which orders the copies
-// after the frame they read and before the draws that read them.
+// VR: see nhl3on3_vr.h. Three threads are involved:
+//  - game thread: aims the game's camera from the head, so that the game leaves nothing out that
+//    could be seen from there (nhl3on3_display.cpp), and keeps time with the headset;
+//  - render thread: draws the frame for both eyes (RenderEyes in nhl3on3_native_renderer.cpp);
+//  - XR thread: runs the OpenXR frame loop and copies the latest pictures into the headset's
+//    swapchains, each with the pose it was drawn from, so that the runtime can correct it to where
+//    the head is by then. It goes on while the game loads.
+// The GPU work of both goes to the renderer's queue, which keeps it in order.
 
 #include "nhl3on3_vr.h"
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "nhl3on3_config.h"
+
+#include <rex/logging/log_category.h>
 
 #if !defined(_WIN32)
 
 namespace nhl3on3::vr {
 
 bool Enabled() { return false; }
-void TableTransform(float& scale, float centre[3]) {
-  scale = 0.01f;
-  centre[0] = centre[1] = centre[2] = 0.0f;
+void SetRink(const float*, const float*) {}
+bool Head(HeadInRink&) { return false; }
+bool HoldFrame() { return false; }
+bool PadGesture(bool, float, float) { return false; }
+void Start(void*, void*) {}
+bool GetEyes(Eyes&) { return false; }
+bool FromGame(const EyeView&, const float[4][4], EyeTransform&) { return false; }
+void FromPanel(const EyeView&, EyeTransform&) {}
+bool FromSign(const EyeView&, int, EyeTransform&) { return false; }
+bool InScoreBox(float, float, float, float) { return false; }
+void FromRoom(const EyeView&, EyeTransform&) {}
+size_t Room(RoomVertex*) { return 0; }
+std::mutex& QueueMutex() {
+  static std::mutex mutex;
+  return mutex;
 }
-bool FrameEye(EyeView&) { return false; }
-void NoteStereoFrame() {}
-void OnGuestSwap() {}
-void InstallPresenterHook() {}
-void OnHostSwap() {}
-void HudSqueeze(float& x, float& y) { x = y = 1.0f; }
+void Submit(void*, void*, const Eyes*) {}
 
 }  // namespace nhl3on3::vr
 
@@ -44,19 +45,24 @@ void HudSqueeze(float& x, float& y) { x = y = 1.0f; }
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
-#include <deque>
-#include <functional>
-#include <mutex>
+#include <format>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include <rex/graphics/graphics_system.h>
-#include <rex/runtime.h>
-#include <rex/ui/d3d12/d3d12_presenter.h>
-#include <rex/ui/d3d12/d3d12_provider.h>
-#include <rex/ui/presenter.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
 
 #define XR_NO_PROTOTYPES
 #define XR_USE_PLATFORM_WIN32
@@ -64,249 +70,148 @@ void HudSqueeze(float& x, float& y) { x = y = 1.0f; }
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
-#include "nhl3on3_vtable.h"
+#include "nhl3on3_settings.h"
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
 using nhl3on3::vr::EyeView;
-using GuestOutputContext = rex::ui::Presenter::GuestOutputRefreshContext;
-
-// How long after the last stereo frame the headset keeps showing the rink.
-constexpr auto kStereoTimeout = std::chrono::milliseconds(250);
 
 enum Slot { kLeft = 0, kRight = 1, kScreen = 2, kSlots = 3 };
 
-// --- game thread ------------------------------------------------------------
+ID3D12Device* g_device = nullptr;
+ID3D12CommandQueue* g_queue = nullptr;
+std::atomic<uint32_t> g_eye_width{0}, g_eye_height{0};
 
-struct Frame {
-  bool stereo;
-  int eye;
-  EyeView view;
-};
+// --- matrices and vectors, row-major for column vectors -----------------------
 
-std::mutex g_game_mutex;
-int g_eye = kLeft;
-bool g_have_view = false;
-bool g_stereo = false;
-EyeView g_view{};
+using Vec = std::array<double, 3>;
+using Mat = std::array<std::array<double, 4>, 4>;
 
-// Latest eye poses from the XR thread.
+double Dot(const Vec& a, const Vec& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+Vec Cross(const Vec& a, const Vec& b) {
+  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+Vec Turn(const float q[4], const Vec& v) {
+  const Vec axis{q[0], q[1], q[2]};
+  Vec t = Cross(axis, v);
+  for (double& c : t) c *= 2.0;
+  const Vec u = Cross(axis, t);
+  return {v[0] + t[0] * q[3] + u[0], v[1] + t[1] * q[3] + u[1], v[2] + t[2] * q[3] + u[2]};
+}
+
+Mat operator*(const Mat& a, const Mat& b) {
+  Mat out{};
+  for (int r = 0; r < 4; ++r)
+    for (int c = 0; c < 4; ++c)
+      for (int k = 0; k < 4; ++k) out[r][c] += a[r][k] * b[k][c];
+  return out;
+}
+
+bool Invert(Mat m, Mat& out) {
+  out = {};
+  for (int i = 0; i < 4; ++i) out[i][i] = 1.0;
+  for (int c = 0; c < 4; ++c) {
+    int pivot = c;
+    for (int r = c + 1; r < 4; ++r)
+      if (std::fabs(m[r][c]) > std::fabs(m[pivot][c])) pivot = r;
+    if (std::fabs(m[pivot][c]) < 1e-12) return false;
+    std::swap(m[c], m[pivot]);
+    std::swap(out[c], out[pivot]);
+    const double d = 1.0 / m[c][c];
+    for (int k = 0; k < 4; ++k) m[c][k] *= d, out[c][k] *= d;
+    for (int r = 0; r < 4; ++r) {
+      if (r == c) continue;
+      const double f = m[r][c];
+      for (int k = 0; k < 4; ++k) m[r][k] -= f * m[c][k], out[r][k] -= f * out[c][k];
+    }
+  }
+  return true;
+}
+
+void Store(const Mat& m, float out[4][4]) {
+  for (int r = 0; r < 4; ++r)
+    for (int c = 0; c < 4; ++c) out[r][c] = float(m[r][c]);
+}
+
+// --- the headset's state, shared by the threads --------------------------------
+
 std::mutex g_views_mutex;
-std::array<EyeView, 2> g_latest{};
-bool g_latest_valid = false;
+std::condition_variable g_frame_ready;
+std::array<EyeView, 2> g_views{};
+bool g_tracking = false;
+uint64_t g_frame_count = 0;
+double g_floor = -1.5;  // the floor's height in the room (LOCAL starts near the eyes)
 
-// Frames queued at VdSwap, taken by the GPU thread at the matching swap.
-std::mutex g_frames_mutex;
-std::deque<Frame> g_frames;
+// Half the size of what is shown of the arena, in game units: to just outside the boards.
+constexpr double kRinkWidth = 10.3, kRinkLength = 24.3;
 
-// --- GPU thread -> XR thread ------------------------------------------------
+// Where the rink is in the room: centre ice, the direction of the far end (turned from -z about the
+// vertical axis) and metres per game unit.
+struct Place {
+  Vec centre{0.0, -0.45, -0.95};
+  double yaw = 0.0;
+  double scale = 0.025;
+};
+Place g_place;               // under g_views_mutex, like the rest here
+Vec g_rink_up{0, 1, 0}, g_rink_ahead{0, 0, -1};
+bool g_recenter = false;
+
+Vec HeadPosition() {
+  Vec out;
+  for (int i = 0; i < 3; ++i) out[i] = (g_views[0].position[i] + g_views[1].position[i]) * 0.5;
+  return out;
+}
+
+// Puts the rink in front of the player, its long side leading away. Holds g_views_mutex.
+void PlaceRink() {
+  const Vec head = HeadPosition();
+  Vec look = Turn(g_views[0].orientation, {0, 0, -1});
+  if (std::hypot(look[0], look[2]) < 0.2) look = Turn(g_views[0].orientation, {0, 1, 0});
+  g_place.yaw = std::atan2(-look[0], -look[2]);
+  const double distance = NHL3_CFG(vr_table_distance);
+  g_place.scale = std::clamp(double(NHL3_CFG(vr_scale)), 0.002, 1.0);
+  g_place.centre = {head[0] - std::sin(g_place.yaw) * distance, head[1] - NHL3_CFG(vr_table_height),
+                    head[2] - std::cos(g_place.yaw) * distance};
+  REXLOG_INFO("VR: rink placed at ({:.2f}, {:.2f}, {:.2f}), {:.2f} m long", g_place.centre[0],
+              g_place.centre[1], g_place.centre[2], g_place.scale * 2.0 * kRinkLength);
+}
+
+// The rink's axes in the room.
+Vec RoomRight() { return {std::cos(g_place.yaw), 0.0, -std::sin(g_place.yaw)}; }
+Vec RoomAhead() { return {-std::sin(g_place.yaw), 0.0, -std::cos(g_place.yaw)}; }
+
+// Room to an eye's clip space (depth 0 to 1).
+Mat EyeClip(const EyeView& eye) {
+  const Vec right = Turn(eye.orientation, {1, 0, 0}), up = Turn(eye.orientation, {0, 1, 0}),
+            ahead = Turn(eye.orientation, {0, 0, -1});
+  const Vec at{eye.position[0], eye.position[1], eye.position[2]};
+  Mat view{};
+  for (int c = 0; c < 3; ++c) view[0][c] = right[c], view[1][c] = up[c], view[2][c] = ahead[c];
+  view[0][3] = -Dot(right, at), view[1][3] = -Dot(up, at), view[2][3] = -Dot(ahead, at);
+  view[3][3] = 1.0;
+  const double l = -eye.tan_left, r = eye.tan_right, t = eye.tan_up, b = -eye.tan_down;
+  constexpr double kNear = 0.03, kFar = 60.0;
+  Mat projection{};
+  projection[0][0] = 2.0 / (r - l), projection[0][2] = -(r + l) / (r - l);
+  projection[1][1] = 2.0 / (t - b), projection[1][2] = -(t + b) / (t - b);
+  projection[2][2] = kFar / (kFar - kNear), projection[2][3] = -kNear * kFar / (kFar - kNear);
+  projection[3][2] = 1.0;
+  return projection * view;
+}
+
+// --- pictures from the render thread --------------------------------------------
 
 struct Image {
   ComPtr<ID3D12Resource> texture;
-  uint32_t width = 0, height = 0;  // part of the texture with the frame
   EyeView view{};
-  Clock::time_point updated;
 };
-std::mutex g_images_mutex;
-std::array<Image, kSlots> g_images;
+std::mutex g_queue_mutex;
+std::array<Image, kSlots> g_images;  // under g_queue_mutex
+bool g_stereo = false;
 
-std::atomic<float> g_hud_tan_x{0.0f}, g_hud_tan_y{0.0f};
-std::atomic<int> g_lag{1};
-std::atomic<int64_t> g_last_stereo_ns{0};
-
-int64_t NowNs() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch())
-      .count();
-}
-
-bool StereoActive() {
-  return NowNs() - g_last_stereo_ns.load(std::memory_order_relaxed) <
-         std::chrono::duration_cast<std::chrono::nanoseconds>(kStereoTimeout).count();
-}
-
-// --- GPU thread ---------------------------------------------------------------
-
-struct PresenterAccess : rex::ui::Presenter {
-  using RefreshFn = bool (rex::ui::Presenter::*)(uint32_t, uint32_t, uint32_t,
-                                                 std::function<bool(GuestOutputContext&)>, bool&);
-  static RefreshFn Refresh() { return &PresenterAccess::RefreshGuestOutputImpl; }
-};
-using RefreshThunk = bool (*)(rex::ui::Presenter*, uint32_t, uint32_t, uint32_t,
-                              std::function<bool(GuestOutputContext&)>, bool&);
-RefreshThunk g_refresh = nullptr;
-
-ID3D12Device* g_device = nullptr;
-ID3D12CommandQueue* g_queue = nullptr;
-
-// The guest output image the presenter refreshed for the current swap.
-ComPtr<ID3D12Resource> g_guest_output;
-uint32_t g_guest_width = 0, g_guest_height = 0;
-
-bool HookedRefresh(rex::ui::Presenter* self, uint32_t mailbox, uint32_t width, uint32_t height,
-                   std::function<bool(GuestOutputContext&)> refresher, bool& is_8bpc) {
-  auto wrapped = [inner = std::move(refresher), width, height](GuestOutputContext& context) {
-    const bool ok = inner(context);
-    if (ok) {
-      auto& d3d12 = static_cast<rex::ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(
-          context);
-      g_guest_output = d3d12.resource_uav_capable();
-      g_guest_width = width;
-      g_guest_height = height;
-    }
-    return ok;
-  };
-  return g_refresh(self, mailbox, width, height, std::move(wrapped), is_8bpc);
-}
-
-// Copies guest output images on the direct queue.
-struct Copier {
-  static constexpr int kDepth = 3;
-  ComPtr<ID3D12CommandAllocator> allocators[kDepth];
-  std::vector<ComPtr<ID3D12Resource>> in_use[kDepth];
-  uint64_t done_at[kDepth] = {};
-  ComPtr<ID3D12GraphicsCommandList> list;
-  ComPtr<ID3D12Fence> fence;
-  uint64_t fence_value = 0;
-  HANDLE event = nullptr;
-  int next = 0;
-  bool ready = false;
-  bool failed = false;
-
-  bool Init() {
-    for (auto& allocator : allocators) {
-      if (FAILED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                  IID_PPV_ARGS(&allocator)))) {
-        return false;
-      }
-    }
-    if (FAILED(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                           allocators[0].Get(), nullptr, IID_PPV_ARGS(&list))) ||
-        FAILED(list->Close()) ||
-        FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
-      return false;
-    }
-    event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    return event != nullptr;
-  }
-
-  void Wait(uint64_t value) {
-    if (fence->GetCompletedValue() < value) {
-      fence->SetEventOnCompletion(value, event);
-      WaitForSingleObject(event, 1000);
-    }
-  }
-};
-Copier g_copier;
-
-ComPtr<ID3D12Resource> MakeTexture(const D3D12_RESOURCE_DESC& like, D3D12_RESOURCE_STATES state) {
-  D3D12_RESOURCE_DESC desc = {};
-  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-  desc.Width = like.Width;
-  desc.Height = like.Height;
-  desc.DepthOrArraySize = 1;
-  desc.MipLevels = 1;
-  desc.Format = like.Format;
-  desc.SampleDesc.Count = 1;
-  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-  D3D12_HEAP_PROPERTIES heap = {};
-  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-  ComPtr<ID3D12Resource> texture;
-  if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
-                                               IID_PPV_ARGS(&texture)))) {
-    return nullptr;
-  }
-  return texture;
-}
-
-D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
-                                  D3D12_RESOURCE_STATES after) {
-  D3D12_RESOURCE_BARRIER barrier = {};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-  barrier.Transition.pResource = resource;
-  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-  barrier.Transition.StateBefore = before;
-  barrier.Transition.StateAfter = after;
-  return barrier;
-}
-
-// Textures read by the XR thread rest in this state.
-constexpr D3D12_RESOURCE_STATES kShaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-
-void CopyGuestOutput(const Frame& frame) {
-  ComPtr<ID3D12Resource> source = std::move(g_guest_output);
-  if (!source || g_copier.failed) {
-    return;
-  }
-  if (!g_copier.ready) {
-    if (!g_copier.Init()) {
-      g_copier.failed = true;
-      REXLOG_ERROR("VR: couldn't set up the frame copy");
-      return;
-    }
-    g_copier.ready = true;
-  }
-  const int slot = frame.stereo ? frame.eye : kScreen;
-  const D3D12_RESOURCE_DESC source_desc = source->GetDesc();
-  ComPtr<ID3D12Resource> target;
-  {
-    std::lock_guard lock(g_images_mutex);
-    target = g_images[slot].texture;
-  }
-  bool fresh = false;
-  if (!target || target->GetDesc().Width != source_desc.Width ||
-      target->GetDesc().Height != source_desc.Height ||
-      target->GetDesc().Format != source_desc.Format) {
-    target = MakeTexture(source_desc, kShaderRead);
-    if (!target) {
-      g_copier.failed = true;
-      REXLOG_ERROR("VR: couldn't create a {}x{} eye texture", source_desc.Width,
-                   source_desc.Height);
-      return;
-    }
-    fresh = true;
-    REXLOG_INFO("VR: {} texture {}x{}", slot == kScreen ? "screen" : (slot ? "right" : "left"),
-                source_desc.Width, source_desc.Height);
-  }
-
-  const int i = g_copier.next;
-  g_copier.next = (i + 1) % Copier::kDepth;
-  g_copier.Wait(g_copier.done_at[i]);
-  g_copier.in_use[i].clear();
-  g_copier.allocators[i]->Reset();
-  auto* list = g_copier.list.Get();
-  list->Reset(g_copier.allocators[i].Get(), nullptr);
-  const D3D12_RESOURCE_STATES source_state =
-      rex::ui::d3d12::D3D12Presenter::kGuestOutputInternalState;
-  D3D12_RESOURCE_BARRIER before[] = {
-      Transition(source.Get(), source_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-      Transition(target.Get(), kShaderRead, D3D12_RESOURCE_STATE_COPY_DEST)};
-  list->ResourceBarrier(2, before);
-  list->CopyResource(target.Get(), source.Get());
-  D3D12_RESOURCE_BARRIER after[] = {
-      Transition(source.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, source_state),
-      Transition(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kShaderRead)};
-  list->ResourceBarrier(2, after);
-  list->Close();
-  ID3D12CommandList* lists[] = {list};
-  g_queue->ExecuteCommandLists(1, lists);
-  g_queue->Signal(g_copier.fence.Get(), ++g_copier.fence_value);
-  g_copier.done_at[i] = g_copier.fence_value;
-  g_copier.in_use[i] = {source, target};
-
-  std::lock_guard lock(g_images_mutex);
-  Image& image = g_images[slot];
-  if (fresh) {
-    image.texture = target;
-  }
-  image.width = g_guest_width ? g_guest_width : uint32_t(source_desc.Width);
-  image.height = g_guest_height ? g_guest_height : source_desc.Height;
-  image.view = frame.view;
-  image.updated = Clock::now();
-}
-
-// --- XR thread ----------------------------------------------------------------
+// --- XR thread ------------------------------------------------------------------
 
 #define NHL3ON3_XR_FUNCTIONS(X)              \
   X(xrDestroyInstance)                       \
@@ -332,6 +237,7 @@ void CopyGuestOutput(const Frame& frame) {
   X(xrBeginFrame)                            \
   X(xrEndFrame)                              \
   X(xrLocateViews)                           \
+  X(xrLocateSpace)                           \
   X(xrResultToString)
 
 struct Xr {
@@ -396,7 +302,7 @@ struct Swapchain {
 struct XrState {
   XrSystemId system = XR_NULL_SYSTEM_ID;
   XrSession session = XR_NULL_HANDLE;
-  XrSpace local = XR_NULL_HANDLE;
+  XrSpace local = XR_NULL_HANDLE, stage = XR_NULL_HANDLE;
   XrSessionState state = XR_SESSION_STATE_UNKNOWN;
   bool running = false;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -603,6 +509,10 @@ bool CreateSession() {
              "xrCreateReferenceSpace")) {
     return false;
   }
+  space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;  // knows the floor; optional
+  if (XR_FAILED(xr.xrCreateReferenceSpace(g_xr.session, &space, &g_xr.stage))) {
+    g_xr.stage = XR_NULL_HANDLE;
+  }
 
   uint32_t count = 0;
   xr.xrEnumerateSwapchainFormats(g_xr.session, 0, &count, nullptr);
@@ -634,6 +544,15 @@ bool CreateSession() {
       !CreateBlitPipeline()) {
     return false;
   }
+  const double scale = std::clamp(NHL3_CFG(vr_resolution), 0.3, 2.0);
+  for (auto& view : views) {
+    view.recommendedImageRectWidth =
+        std::min(uint32_t(view.recommendedImageRectWidth * scale), view.maxImageRectWidth);
+    view.recommendedImageRectHeight =
+        std::min(uint32_t(view.recommendedImageRectHeight * scale), view.maxImageRectHeight);
+  }
+  g_eye_width = views[0].recommendedImageRectWidth;
+  g_eye_height = views[0].recommendedImageRectHeight;
   for (int eye = 0; eye < 2; ++eye) {
     if (!CreateSwapchain(g_xr.eyes[eye], int32_t(views[eye].recommendedImageRectWidth),
                          int32_t(views[eye].recommendedImageRectHeight))) {
@@ -685,8 +604,10 @@ EyeView ToEyeView(const XrView& view) {
   eye.orientation[1] = view.pose.orientation.y;
   eye.orientation[2] = view.pose.orientation.z;
   eye.orientation[3] = view.pose.orientation.w;
-  eye.tan_x = std::max(std::tan(-view.fov.angleLeft), std::tan(view.fov.angleRight));
-  eye.tan_y = std::max(std::tan(view.fov.angleUp), std::tan(-view.fov.angleDown));
+  eye.tan_left = std::tan(-view.fov.angleLeft);
+  eye.tan_right = std::tan(view.fov.angleRight);
+  eye.tan_up = std::tan(view.fov.angleUp);
+  eye.tan_down = std::tan(-view.fov.angleDown);
   return eye;
 }
 
@@ -696,6 +617,45 @@ XrPosef ToPose(const EyeView& eye) {
   pose.orientation = {eye.orientation[0], eye.orientation[1], eye.orientation[2],
                       eye.orientation[3]};
   return pose;
+}
+
+// The flat screen: behind the rink's place, at the height the eyes had.
+XrPosef ScreenPose() {
+  std::lock_guard lock(g_views_mutex);
+  const Vec ahead = RoomAhead();
+  const double distance = NHL3_CFG(vr_screen_distance) - NHL3_CFG(vr_table_distance);
+  XrPosef pose{};
+  pose.orientation.y = float(std::sin(g_place.yaw * 0.5));
+  pose.orientation.w = float(std::cos(g_place.yaw * 0.5));
+  pose.position = {float(g_place.centre[0] + ahead[0] * distance),
+                   float(g_place.centre[1] + NHL3_CFG(vr_table_height)),
+                   float(g_place.centre[2] + ahead[2] * distance)};
+  return pose;
+}
+
+void FindFloor(XrTime time) {
+  if (!g_xr.stage) {
+    return;
+  }
+  XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+  if (XR_SUCCEEDED(xr.xrLocateSpace(g_xr.stage, g_xr.local, time, &location)) &&
+      (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+    std::lock_guard lock(g_views_mutex);
+    g_floor = location.pose.position.y;
+  }
+}
+
+void HandleKeys() {
+  DWORD process = 0;
+  GetWindowThreadProcessId(GetForegroundWindow(), &process);
+  static bool was_down = false;
+  const bool down = process == GetCurrentProcessId() && (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+  std::lock_guard lock(g_views_mutex);
+  if (g_tracking && ((down && !was_down) || g_recenter)) {
+    PlaceRink();
+  }
+  g_recenter = false;
+  was_down = down;
 }
 
 void Blit(Swapchain& swapchain, uint32_t image_index, int slot, const Image& image) {
@@ -720,9 +680,8 @@ void Blit(Swapchain& swapchain, uint32_t image_index, int slot, const Image& ima
   list->RSSetViewports(1, &viewport);
   list->RSSetScissorRects(1, &scissor);
   list->SetGraphicsRootDescriptorTable(0, gpu);
-  const D3D12_RESOURCE_DESC desc = image.texture->GetDesc();
-  const float constants[4] = {float(image.width) / float(desc.Width),
-                              float(image.height) / float(desc.Height), g_xr.decode ? 1.0f : 0.0f,
+  const float constants[4] = {1.0f,
+                              1.0f, g_xr.decode ? 1.0f : 0.0f,
                               0.0f};
   list->SetGraphicsRoot32BitConstants(1, 4, constants, 0);
   list->DrawInstanced(3, 1, 0, 0);
@@ -754,7 +713,7 @@ void RunFrame() {
   if (frame.predictedDisplayPeriod > 0 &&
       std::llabs(frame.predictedDisplayPeriod - logged_period) > 200000) {
     logged_period = frame.predictedDisplayPeriod;
-    REXLOG_INFO("VR: headset refresh {:.1f} Hz (each eye gets every other game frame)",
+    REXLOG_INFO("VR: headset refresh {:.1f} Hz",
                 1e9 / double(logged_period));
   }
   XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
@@ -770,14 +729,24 @@ void RunFrame() {
   std::array<XrView, 2> views{};
   views[0].type = views[1].type = XR_TYPE_VIEW;
   uint32_t view_count = 0;
-  if (XR_SUCCEEDED(xr.xrLocateViews(g_xr.session, &locate, &view_state, 2, &view_count,
+  const bool located =
+      XR_SUCCEEDED(xr.xrLocateViews(g_xr.session, &locate, &view_state, 2, &view_count,
                                     views.data())) &&
       view_count == 2 && (view_state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) &&
-      (view_state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT)) {
+      (view_state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT);
+  FindFloor(frame.predictedDisplayTime);
+  {
     std::lock_guard lock(g_views_mutex);
-    g_latest = {ToEyeView(views[0]), ToEyeView(views[1])};
-    g_latest_valid = true;
+    ++g_frame_count;
+    if (located) {
+      g_views = {ToEyeView(views[0]), ToEyeView(views[1])};
+      if (!g_tracking) {
+        g_tracking = true;
+        PlaceRink();
+      }
+    }
   }
+  g_frame_ready.notify_all();
 
   XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   std::array<XrCompositionLayerProjectionView, 2> projection_views{};
@@ -786,21 +755,28 @@ void RunFrame() {
   uint32_t layer_count = 0;
 
   if (frame.shouldRender) {
-    std::array<Image, kSlots> images;
+    // Swapchain images are waited for before the lock: the renderer must not wait for the headset.
+    bool stereo, screen;
     {
-      std::lock_guard lock(g_images_mutex);
-      images = g_images;
+      std::lock_guard lock(g_queue_mutex);
+      stereo = g_stereo && g_images[kLeft].texture && g_images[kRight].texture;
+      screen = !stereo && g_images[kScreen].texture;
     }
-    const auto now = Clock::now();
-    const bool stereo = images[kLeft].texture && images[kRight].texture && StereoActive() &&
-                        now - images[kLeft].updated < kStereoTimeout &&
-                        now - images[kRight].updated < kStereoTimeout;
-    const bool screen = !stereo && images[kScreen].texture;
     if (stereo || screen) {
       if (g_xr.fence->GetCompletedValue() < g_xr.fence_value) {
         g_xr.fence->SetEventOnCompletion(g_xr.fence_value, g_xr.event);
         WaitForSingleObject(g_xr.event, 1000);
       }
+      std::vector<Swapchain*> acquired;
+      uint32_t index[2] = {};
+      bool ok = true;
+      for (int i = 0; i < (stereo ? 2 : 1) && ok; ++i) {
+        Swapchain& swapchain = stereo ? g_xr.eyes[i] : g_xr.screen;
+        ok = Acquire(swapchain, index[i]);
+        if (ok) acquired.push_back(&swapchain);
+      }
+      std::unique_lock queue_lock(g_queue_mutex);
+      const std::array<Image, kSlots> images = g_images;
       g_xr.allocator->Reset();
       auto* list = g_xr.list.Get();
       list->Reset(g_xr.allocator.Get(), g_xr.pipeline.Get());
@@ -809,37 +785,26 @@ void RunFrame() {
       list->SetDescriptorHeaps(1, heaps);
       list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-      std::vector<Swapchain*> acquired;
-      bool ok = true;
-      if (stereo) {
-        for (int eye = 0; eye < 2 && ok; ++eye) {
-          uint32_t index = 0;
-          ok = Acquire(g_xr.eyes[eye], index);
-          if (ok) {
-            acquired.push_back(&g_xr.eyes[eye]);
-            Blit(g_xr.eyes[eye], index, eye, images[eye]);
-            const EyeView& drawn = images[eye].view;
-            auto& view = projection_views[eye];
-            view.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-            view.pose = ToPose(drawn);
-            view.fov = {-std::atan(drawn.tan_x), std::atan(drawn.tan_x), std::atan(drawn.tan_y),
-                        -std::atan(drawn.tan_y)};
-            view.subImage.swapchain = g_xr.eyes[eye].handle;
-            view.subImage.imageRect = {{0, 0}, {g_xr.eyes[eye].width, g_xr.eyes[eye].height}};
-          }
+      if (ok && stereo) {
+        for (int eye = 0; eye < 2; ++eye) {
+          Blit(g_xr.eyes[eye], index[eye], eye, images[eye]);
+          const EyeView& drawn = images[eye].view;
+          auto& view = projection_views[eye];
+          view.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+          view.pose = ToPose(drawn);
+          view.fov = {-std::atan(drawn.tan_left), std::atan(drawn.tan_right),
+                      std::atan(drawn.tan_up), -std::atan(drawn.tan_down)};
+          view.subImage.swapchain = g_xr.eyes[eye].handle;
+          view.subImage.imageRect = {{0, 0}, {g_xr.eyes[eye].width, g_xr.eyes[eye].height}};
         }
-      } else {
-        uint32_t index = 0;
-        ok = Acquire(g_xr.screen, index);
-        if (ok) {
-          acquired.push_back(&g_xr.screen);
-          Blit(g_xr.screen, index, kScreen, images[kScreen]);
-        }
+      } else if (ok) {
+        Blit(g_xr.screen, index[0], kScreen, images[kScreen]);
       }
       list->Close();
       ID3D12CommandList* lists[] = {list};
       g_queue->ExecuteCommandLists(1, lists);
       g_queue->Signal(g_xr.fence.Get(), ++g_xr.fence_value);
+      queue_lock.unlock();
       for (int slot = 0; slot < kSlots; ++slot) {
         g_xr.in_use[slot] = images[slot].texture;
       }
@@ -857,8 +822,7 @@ void RunFrame() {
         quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         quad.subImage.swapchain = g_xr.screen.handle;
         quad.subImage.imageRect = {{0, 0}, {g_xr.screen.width, g_xr.screen.height}};
-        quad.pose.orientation.w = 1.0f;
-        quad.pose.position = {0.0f, 0.0f, -float(NHL3_CFG(vr_screen_distance))};
+        quad.pose = ScreenPose();
         quad.size = {width, width * 9.0f / 16.0f};
         layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
       }
@@ -925,16 +889,9 @@ void XrThread() {
     return;
   }
   bool quit = false;
-  bool f9_down = false;
   while (!quit) {
     HandleEvents(quit);
-    const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-    if (f9 && !f9_down) {
-      const int lag = (g_lag.load() + 1) % 3;
-      g_lag.store(lag);
-      REXLOG_INFO("VR: frame lag {}", lag);
-    }
-    f9_down = f9;
+    HandleKeys();
     if (g_xr.running) {
       RunFrame();
     } else {
@@ -942,10 +899,8 @@ void XrThread() {
     }
   }
   REXLOG_INFO("VR: session ended");
-  {
-    std::lock_guard lock(g_views_mutex);
-    g_latest_valid = false;
-  }
+  std::lock_guard lock(g_views_mutex);
+  g_tracking = false;
 }
 
 }  // namespace
@@ -953,121 +908,292 @@ void XrThread() {
 namespace nhl3on3::vr {
 
 bool Enabled() {
-  static const bool enabled = NHL3_CFG(vr);
+  static const bool enabled = [] {
+    if (!NHL3_CFG(vr)) return false;
+    if (NHL3_CFG(legacy_renderer)) {
+      REXLOG_WARN("VR: does not work with legacy_renderer; VR is off");
+      return false;
+    }
+    return true;
+  }();
   return enabled;
 }
 
-void TableTransform(float& scale, float centre[3]) {
-  scale = float(std::clamp(NHL3_CFG(vr_scale), 0.0005, 1.0));
-  centre[0] = 0.0f;
-  centre[1] = -float(NHL3_CFG(vr_table_height));
-  centre[2] = -float(NHL3_CFG(vr_table_distance));
+void SetRink(const float up[3], const float ahead[3]) {
+  std::lock_guard lock(g_views_mutex);
+  g_rink_up = {up[0], up[1], up[2]};
+  g_rink_ahead = {ahead[0], ahead[1], ahead[2]};
 }
 
-bool FrameEye(EyeView& out) {
-  std::lock_guard lock(g_game_mutex);
-  if (!g_have_view) {
-    std::lock_guard views(g_views_mutex);
-    if (!g_latest_valid) {
-      return false;
-    }
-    g_view = g_latest[g_eye];
-    g_have_view = true;
+bool Head(HeadInRink& out) {
+  std::lock_guard lock(g_views_mutex);
+  if (!g_tracking) {
+    return false;
   }
-  out = g_view;
+  const Vec head = HeadPosition(), right = RoomRight(), ahead = RoomAhead();
+  const Vec from{head[0] - g_place.centre[0], head[1] - g_place.centre[1], head[2] - g_place.centre[2]};
+  const Vec look = Turn(g_views[0].orientation, {0, 0, -1}), top = Turn(g_views[0].orientation, {0, 1, 0});
+  auto to_rink = [&](const Vec& v, double scale, float to[3]) {
+    to[0] = float(Dot(v, right) * scale), to[1] = float(v[1] * scale), to[2] = float(Dot(v, ahead) * scale);
+  };
+  to_rink(from, 1.0 / g_place.scale, out.position);
+  to_rink(look, 1.0, out.ahead);
+  to_rink(top, 1.0, out.up);
+  // "Up" is away from the player, across the rink. It follows where they stand and not where they
+  // look, or a glance to the side would turn a skater. Leaning over centre ice keeps the last one.
+  static double last[2] = {0.0, 1.0};
+  const double x = -Dot(from, right), z = -Dot(from, ahead), length = std::hypot(x, z);
+  if (length > 0.2) {
+    last[0] = x / length, last[1] = z / length;
+  }
+  out.stick_up[0] = float(last[0]), out.stick_up[1] = float(last[1]);
   return true;
 }
 
-void NoteStereoFrame() {
-  std::lock_guard lock(g_game_mutex);
-  g_stereo = true;
+bool HoldFrame() {
+  static uint64_t seen = 0;
+  std::unique_lock lock(g_views_mutex);
+  if (!g_tracking) {
+    return false;
+  }
+  const bool next = g_frame_ready.wait_for(lock, std::chrono::milliseconds(50),
+                                           [] { return g_frame_count != seen; });
+  seen = g_frame_count;
+  return next;
 }
 
-void OnGuestSwap() {
-  std::lock_guard lock(g_game_mutex);
-  {
-    std::lock_guard frames(g_frames_mutex);
-    g_frames.push_back({g_stereo && g_have_view, g_eye, g_view});
-    while (g_frames.size() > 8) {
-      g_frames.pop_front();
+bool PadGesture(bool both, float left_y, float right_y) {
+  static bool was_down = false, moved = false;
+  static Clock::time_point last;
+  const Clock::time_point now = Clock::now();
+  if (both) {
+    if (!was_down) {
+      moved = false;
+      last = now;
+    }
+    const double seconds = std::min(std::chrono::duration<double>(now - last).count(), 0.1);
+    last = now;
+    std::lock_guard lock(g_views_mutex);
+    if (std::fabs(right_y) > 0.4f) {
+      g_place.centre[1] += right_y * 0.35 * seconds;
+      moved = true;
+    }
+    if (std::fabs(left_y) > 0.4f) {
+      g_place.scale = std::clamp(g_place.scale * std::exp(left_y * 0.7 * seconds), 0.005, 1.0);
+      moved = true;
+    }
+  } else if (was_down) {
+    std::unique_lock lock(g_views_mutex);
+    if (!moved) {
+      g_recenter = true;
+    } else {
+      const double scale = g_place.scale, height = HeadPosition()[1] - g_place.centre[1];
+      lock.unlock();
+      nhl3on3::SaveSetting("vr_scale", std::format("{:.4f}", scale));
+      nhl3on3::SaveSetting("vr_table_height", std::format("{:.3f}", height));
     }
   }
-  g_stereo = false;
-  g_eye ^= 1;
-  std::lock_guard views(g_views_mutex);
-  g_have_view = g_latest_valid;
-  if (g_have_view) {
-    g_view = g_latest[g_eye];
-  }
+  was_down = both;
+  return both;
 }
 
-void InstallPresenterHook() {
-  auto* runtime = rex::Runtime::instance();
-  auto* system =
-      runtime ? static_cast<rex::graphics::GraphicsSystem*>(runtime->graphics_system()) : nullptr;
-  auto* provider =
-      system ? dynamic_cast<rex::ui::d3d12::D3D12Provider*>(system->provider()) : nullptr;
-  auto* presenter = system ? system->presenter() : nullptr;
-  if (!provider || !presenter) {
-    REXLOG_ERROR("VR: needs the Direct3D 12 renderer; VR is off");
-    return;
-  }
-  g_device = provider->GetDevice();
-  g_queue = provider->GetDirectQueue();
-  if (!PatchVirtual(presenter, VtableOffset(PresenterAccess::Refresh()), &HookedRefresh,
-                    g_refresh)) {
-    REXLOG_ERROR("VR: couldn't hook the presenter; VR is off");
-    return;
-  }
-  g_lag.store(std::clamp(NHL3_CFG(vr_frame_lag), 0, 2));
-  REXLOG_INFO("VR: on, starting OpenXR (frame lag {}; F9 cycles it)", g_lag.load());
+void Start(void* device, void* queue) {
+  g_device = static_cast<ID3D12Device*>(device);
+  g_queue = static_cast<ID3D12CommandQueue*>(queue);
+  REXLOG_INFO("VR: starting OpenXR");
   std::thread(XrThread).detach();
 }
 
-void OnHostSwap() {
-  if (!g_refresh) {
-    return;
-  }
-  // Swaps queued so far, newest first; the frame shown now was drawn with the
-  // camera of the one `lag` swaps back.
-  static std::deque<Frame> history;
-  {
-    std::lock_guard lock(g_frames_mutex);
-    if (g_frames.empty()) {
-      g_guest_output.Reset();
-      return;
-    }
-    history.push_front(g_frames.front());
-    g_frames.pop_front();
-  }
-  while (history.size() > 4) {
-    history.pop_back();
-  }
-  const size_t lag = size_t(g_lag.load(std::memory_order_relaxed));
-  if (lag >= history.size()) {
-    g_guest_output.Reset();
-    return;
-  }
-  const Frame frame = history[lag];
-  if (frame.stereo) {
-    g_last_stereo_ns.store(NowNs(), std::memory_order_relaxed);
-    g_hud_tan_x.store(frame.view.tan_x, std::memory_order_relaxed);
-    g_hud_tan_y.store(frame.view.tan_y, std::memory_order_relaxed);
-  }
-  CopyGuestOutput(frame);
+bool GetEyes(Eyes& out) {
+  std::lock_guard lock(g_views_mutex);
+  out.view[0] = g_views[0], out.view[1] = g_views[1];
+  out.width = g_eye_width, out.height = g_eye_height;
+  return g_tracking && out.width && out.height;
 }
 
-void HudSqueeze(float& x, float& y) {
-  x = y = 1.0f;
-  const float tan_x = g_hud_tan_x.load(std::memory_order_relaxed);
-  const float tan_y = g_hud_tan_y.load(std::memory_order_relaxed);
-  if (!StereoActive() || tan_x <= 0.0f || tan_y <= 0.0f) {
+bool FromGame(const EyeView& eye, const float game[4][4], EyeTransform& out) {
+  Mat to_clip, to_world;
+  for (int r = 0; r < 4; ++r)
+    for (int c = 0; c < 4; ++c) to_clip[r][c] = game[r][c];
+  if (!Invert(to_clip, to_world)) {
+    return false;
+  }
+  std::lock_guard lock(g_views_mutex);
+  const Vec up = g_rink_up, ahead = g_rink_ahead;
+  // Which way right is follows from the game's own picture: its matrix has the directions of
+  // screen right, screen up and the view in its first, second and last row.
+  auto row = [&](int r) { return Vec{to_clip[r][0], to_clip[r][1], to_clip[r][2]}; };
+  Vec right = Cross(up, ahead);
+  if (Dot(Cross(row(1), row(3)), row(0)) < 0.0) {
+    for (double& c : right) c = -c;
+  }
+  const Vec room_right = RoomRight(), room_ahead = RoomAhead();
+  Mat room{};
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      room[r][c] = g_place.scale * (room_right[r] * right[c] + (r == 1 ? up[c] : 0.0) + room_ahead[r] * ahead[c]);
+    }
+    room[r][3] = g_place.centre[r];
+  }
+  room[3][3] = 1.0;
+  Store(EyeClip(eye) * room * to_world, out.view);
+  // The boards and the glass, a little above the ice and below it (its reflections).
+  constexpr double kLength = kRinkLength, kWidth = kRinkWidth, kTop = 5.0, kBottom = 4.2;
+  const bool all = NHL3_CFG(vr_show_arena);
+  const std::array<std::array<double, 4>, kCuts> planes{{{right[0], right[1], right[2], kWidth},
+                                                         {-right[0], -right[1], -right[2], kWidth},
+                                                         {ahead[0], ahead[1], ahead[2], kLength},
+                                                         {-ahead[0], -ahead[1], -ahead[2], kLength},
+                                                         {-up[0], -up[1], -up[2], kTop},
+                                                         {up[0], up[1], up[2], kBottom}}};
+  for (int i = 0; i < kCuts; ++i) {
+    for (int c = 0; c < 4; ++c) {
+      double sum = 0.0;
+      for (int k = 0; k < 4; ++k) sum += planes[i][k] * to_world[k][c];
+      out.cut[i][c] = all ? 0.0f : float(sum);
+    }
+  }
+  return true;
+}
+
+// The score box in the 2D picture's clip space.
+constexpr double kScoreX = -0.64, kScoreY = 0.66;
+
+bool InScoreBox(float x0, float y0, float x1, float y1) {
+  return x0 > kScoreX - 0.2 && x1 < kScoreX + 0.2 && y0 > kScoreY - 0.2 && y1 < kScoreY + 0.2;
+}
+
+void FromPanel(const EyeView& eye, EyeTransform& out) {
+  out = {};
+  std::lock_guard lock(g_views_mutex);
+  // Over the far side of the rink as the player sees it, facing them.
+  const Vec head = HeadPosition();
+  double x = g_place.centre[0] - head[0], z = g_place.centre[2] - head[2];
+  static double last[2] = {0.0, -1.0};
+  if (const double length = std::hypot(x, z); length > 0.2) last[0] = x / length, last[1] = z / length;
+  x = last[0], z = last[1];
+  // Beyond the rink's edge on that side.
+  const double across = std::fabs(Dot({x, 0, z}, RoomRight())), along = std::fabs(Dot({x, 0, z}, RoomAhead()));
+  const double back = (std::min(kRinkWidth / std::max(across, 1e-3), kRinkLength / std::max(along, 1e-3)) + 2.0) * g_place.scale;
+  const double half = NHL3_CFG(vr_hud_width) * 0.5;
+  const double height = 5.0 * g_place.scale + half * 9.0 / 16.0;
+  Mat panel{};
+  panel[0][0] = -z * half, panel[2][0] = x * half;
+  panel[1][1] = half * 9.0 / 16.0;
+  panel[0][3] = g_place.centre[0] + x * back;
+  panel[1][3] = g_place.centre[1] + height;
+  panel[2][3] = g_place.centre[2] + z * back;
+  panel[3][3] = 1.0;
+  Mat clip = EyeClip(eye) * panel;
+  clip[2] = {};  // in front of everything
+  Store(clip, out.view);
+}
+
+// The scoreboard, in game units: half its width (all four sides are alike) and its height.
+constexpr double kSignHalf = 6.4, kSignTall = 6.4;
+
+// How far over the ice it hangs: above the eyes of whoever stands at the table, so that it never
+// covers the play. It goes by the settings and not by the head, so it does not move with the player.
+double SignBottom() {
+  return std::max(16.0, NHL3_CFG(vr_table_height) / g_place.scale + 2.5);
+}
+
+bool FromSign(const EyeView& eye, int side, EyeTransform& out) {
+  out = {};
+  std::lock_guard lock(g_views_mutex);
+  const Vec right = RoomRight(), ahead = RoomAhead();
+  const double s = g_place.scale, sign = side & 1 ? -1.0 : 1.0;
+  const Vec& axis = side & 2 ? right : ahead;
+  const Vec normal{axis[0] * sign, 0.0, axis[2] * sign};
+  const Vec centre{g_place.centre[0] + normal[0] * kSignHalf * s,
+                   g_place.centre[1] + (SignBottom() + kSignTall * 0.5) * s,
+                   g_place.centre[2] + normal[2] * kSignHalf * s};
+  if (Dot({eye.position[0] - centre[0], 0.0, eye.position[2] - centre[2]}, normal) <= 0.0) {
+    return false;
+  }
+  const Vec along = Cross({0, 1, 0}, normal);  // to the right for whoever faces this side
+  // The score box is 0.29 of half the picture wide.
+  const double half = (kSignHalf - 0.7) * 2.0 / 0.29 * s, tall = half * 9.0 / 16.0;
+  Mat face{};
+  for (int i = 0; i < 3; ++i) {
+    face[i][0] = along[i] * half;
+    face[i][1] = i == 1 ? tall : 0.0;
+    face[i][3] = centre[i] - along[i] * half * kScoreX - (i == 1 ? tall * kScoreY : 0.0);
+  }
+  face[3][3] = 1.0;
+  Mat clip = EyeClip(eye) * face;
+  clip[2] = {};
+  Store(clip, out.view);
+  return true;
+}
+
+void FromRoom(const EyeView& eye, EyeTransform& out) {
+  out = {};
+  Store(EyeClip(eye), out.view);
+}
+
+size_t Room(RoomVertex out[kRoomVertices]) {
+  std::lock_guard lock(g_views_mutex);
+  const Vec right = RoomRight(), ahead = RoomAhead();
+  size_t n = 0;
+  auto quad = [&](const Vec (&p)[4], const Vec& normal, const Vec& color) {
+    for (int i : {0, 1, 2, 0, 2, 3}) {
+      RoomVertex& v = out[n++];
+      for (int k = 0; k < 3; ++k) {
+        v.position[k] = float(p[i][k]), v.color[k] = float(color[k]), v.normal[k] = float(normal[k]);
+      }
+    }
+  };
+  // A box: its middle and half size along the rink's right and ahead, and its height over the ice.
+  auto box = [&](double cx, double cz, double w, double l, double top, double bottom, const Vec& color, bool lid) {
+    auto corner = [&](double x, double y, double z) {
+      x += cx, z += cz;
+      return Vec{g_place.centre[0] + right[0] * x + ahead[0] * z, g_place.centre[1] + y,
+                 g_place.centre[2] + right[2] * x + ahead[2] * z};
+    };
+    const Vec back{-ahead[0], 0, -ahead[2]}, left{-right[0], 0, -right[2]};
+    quad({corner(w, top, -l), corner(w, top, l), corner(w, bottom, l), corner(w, bottom, -l)}, right, color);
+    quad({corner(-w, top, -l), corner(-w, top, l), corner(-w, bottom, l), corner(-w, bottom, -l)}, left, color);
+    quad({corner(-w, top, l), corner(w, top, l), corner(w, bottom, l), corner(-w, bottom, l)}, ahead, color);
+    quad({corner(-w, top, -l), corner(w, top, -l), corner(w, bottom, -l), corner(-w, bottom, -l)}, back, color);
+    quad({corner(-w, bottom, -l), corner(w, bottom, -l), corner(w, bottom, l), corner(-w, bottom, l)}, {0, -1, 0}, color);
+    if (lid) quad({corner(-w, top, -l), corner(w, top, -l), corner(w, top, l), corner(-w, top, l)}, {0, 1, 0}, color);
+  };
+  const double s = g_place.scale, floor = std::min(g_floor - g_place.centre[1], -6.0 * s - 0.1);
+  const Vec body{0.10, 0.13, 0.20}, trim{0.75, 0.08, 0.10};
+  if (!NHL3_CFG(vr_show_arena)) {
+    const double w = kRinkWidth * s + 0.002, l = kRinkLength * s + 0.002;
+    box(0, 0, w, l, 0.0, -5.0 * s, body, false);                             // the cabinet, open at the ice
+    box(0, 0, w + 0.006, l + 0.006, -4.4 * s, -5.0 * s, trim, true);         // its trim
+    box(0, 0, w * 0.5, l * 0.6, -5.0 * s, floor, {0.05, 0.06, 0.09}, false);  // the foot
+    const Vec c{g_place.centre[0], g_place.centre[1] + floor, g_place.centre[2]};
+    quad({Vec{c[0] - 6, c[1], c[2] - 6}, Vec{c[0] + 6, c[1], c[2] - 6}, Vec{c[0] + 6, c[1], c[2] + 6},
+          Vec{c[0] - 6, c[1], c[2] + 6}}, {0, 2, 0}, {0.06, 0.07, 0.10});
+  }
+  // The scoreboard on its cables.
+  const double sign_bottom = SignBottom(), sign_top = sign_bottom + kSignTall;
+  const double h = kSignHalf * s, rim = h + 0.25 * s;
+  box(0, 0, h, h, sign_top * s, sign_bottom * s, {0.035, 0.045, 0.07}, true);
+  box(0, 0, rim, rim, (sign_top + 0.5) * s, sign_top * s, trim, true);
+  box(0, 0, rim, rim, sign_bottom * s, (sign_bottom - 0.5) * s, trim, true);
+  for (const double x : {-0.8, 0.8}) {
+    for (const double z : {-0.8, 0.8}) {
+      box(x * h, z * h, 0.06 * s, 0.06 * s, 90.0 * s, sign_top * s, {0.30, 0.32, 0.36}, false);
+    }
+  }
+  return n;
+}
+
+std::mutex& QueueMutex() { return g_queue_mutex; }
+
+void Submit(void* left, void* right, const Eyes* eyes) {
+  g_stereo = eyes != nullptr;
+  if (!eyes) {
+    g_images[kScreen].texture = static_cast<ID3D12Resource*>(left);
     return;
   }
-  // The frame spans the eye's view window, so 16:9 HUD proportions need
-  // y = x * (tan_x / tan_y) * 9 / 16.
-  x = float(std::clamp(NHL3_CFG(vr_hud_scale), 0.1, 1.0));
-  y = std::min(1.0f, x * tan_x / tan_y * 9.0f / 16.0f);
+  g_images[kLeft] = {static_cast<ID3D12Resource*>(left), eyes->view[0]};
+  g_images[kRight] = {static_cast<ID3D12Resource*>(right), eyes->view[1]};
 }
 
 }  // namespace nhl3on3::vr

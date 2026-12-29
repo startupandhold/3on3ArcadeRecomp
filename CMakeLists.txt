@@ -58,13 +58,13 @@ set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_gpu_vulkan.cpp
     src/nhl3on3_shader_library.cpp
     src/nhl3on3_chat_keyboard.cpp
+    src/nhl3on3_vr.cpp
     src/nhl3on3_net.cpp
 )
 
 # Not yet ported to the 0.14 SDK; see the migration notes in the README.
 set(NHL3ON3_PENDING_SOURCES
     src/nhl3on3_widescreen.cpp
-    src/nhl3on3_vr.cpp
 )
 
 # OBJECT and never STATIC, an archive drops the REX_EXPORT symbols.

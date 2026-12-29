@@ -66,7 +66,7 @@ $Settings = @(
   @{ Tab = 'Game'; Key = 'mnk_mode'; Label = 'Keyboard as controller'; Kind = 'bool'; Toml = 'bool'; Default = 'false' }
 
   @{ Tab = 'VR'; Key = 'vr'; Label = 'VR headset (OpenXR)'; Kind = 'bool'; Toml = 'bool'; Default = 'false'
-     Tip = "Matches in 3D on a tabletop rink, menus on a virtual screen.`nNeeds an OpenXR runtime (Virtual Desktop VDXR, SteamVR, Oculus) and runs at 120 FPS (60 per eye)." }
+     Tip = "Matches on a table rink you can walk around, menus on a virtual screen. Windows only.`nNeeds an OpenXR runtime (Virtual Desktop VDXR, SteamVR, Oculus). Press both sticks or F9 to recenter." }
 
   @{ Tab = 'Online'; Key = 'online'; Label = 'Online play'; Kind = 'bool'; Toml = 'bool'; Default = 'false' }
   @{ Tab = 'Online'; Key = 'online_gamertag'; Label = 'Gamertag'; Kind = 'text'; Toml = 'string'; Default = ''

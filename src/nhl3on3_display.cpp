@@ -57,9 +57,8 @@ std::atomic<float> g_camera_aspect{0.0f};
 std::atomic<double> g_hold_rate{0.0};
 std::atomic<nhl3on3::PresentMode> g_present_mode{nhl3on3::PresentMode::kVsync};
 
-// VR: the latest eye's view window (tangents), for culling.
-std::atomic<float> g_vr_cull_tan_x{0.0f};
-std::atomic<float> g_vr_cull_tan_y{0.0f};
+// VR: the match camera follows the head.
+std::atomic<bool> g_vr_camera{false};
 
 bool ParsePair(std::string_view text, double& a, double& b) {
   size_t sep = text.find_first_of(":xX");
@@ -195,8 +194,8 @@ namespace nhl3on3 {
 namespace {
 
 void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
-                  const std::string& aspect_ratio, bool legacy_renderer) {
-  std::string fps = fps_cap;
+                  const std::string& aspect_ratio, bool legacy_renderer, bool vr) {
+  std::string fps = vr ? "unlocked" : fps_cap;  // the headset sets the pace (vr::HoldFrame)
   // The game fetches textures through constants it never sets up; without this
   // the GPU module rejects those draws. Reading resolves back in full keeps the
   // score box glyph cache intact.
@@ -235,7 +234,7 @@ void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
   // Waiting for the display would hold a higher frame rate down to its refresh rate.
   const double refresh = DisplayRefreshRate();
   const bool faster = unlocked || (rate > 0.0 ? rate : 60.0) > (refresh > 0.0 ? refresh : 60.0) + 0.5;
-  g_present_mode = !present_sync ? PresentMode::kTearing : faster ? PresentMode::kNoWait : PresentMode::kVsync;
+  g_present_mode = !present_sync || vr ? PresentMode::kTearing : faster ? PresentMode::kNoWait : PresentMode::kVsync;
 
   if (!quality.empty()) {
     int scale = std::clamp(quality[0] - '0', 1, 3);
@@ -281,11 +280,11 @@ void ApplyDisplay(const std::string& fps_cap, const std::string& quality,
 // Draw scale and video mode only take effect before the modules initialize.
 rex::ScopeGuard ConfigureDisplay() {
   auto& config = GetConfig();
-  return rex::Bind<std::string, std::string, std::string, bool>(
-      [](const std::string& fps_cap, const std::string& quality, const std::string& aspect_ratio, bool legacy) {
-        ApplyDisplay(fps_cap, quality, aspect_ratio, legacy);
+  return rex::Bind<std::string, std::string, std::string, bool, bool>(
+      [](const std::string& fps_cap, const std::string& quality, const std::string& aspect_ratio, bool legacy, bool vr) {
+        ApplyDisplay(fps_cap, quality, vr ? "16:9" : aspect_ratio, legacy, vr);
       },
-      config.fps_cap, config.render_quality, config.aspect_ratio, config.legacy_renderer);
+      config.fps_cap, config.render_quality, config.aspect_ratio, config.legacy_renderer, config.vr);
 }
 
 #if !defined(_WIN32)
@@ -576,9 +575,6 @@ REX_HOOK_RAW(__imp__VdSwap) {
   static const nhl3on3::GuestFunc original = nhl3on3::ResolveRuntimeExport("__imp__VdSwap");
   static std::once_flag draw_hooks;
   std::call_once(draw_hooks, nhl3on3::InstallDrawHooks);
-  if (nhl3on3::vr::Enabled()) {
-    nhl3on3::vr::OnGuestSwap();
-  }
   if (NHL3_CFG(latency_probe)) {
     probe::OnSwap(base, ctx.r3.u32);
   }
@@ -594,7 +590,9 @@ REX_HOOK_RAW(__imp__VdSwap) {
       window_start = Clock::now();
     }
   }
-  HoldFrameRate();
+  if (!nhl3on3::vr::Enabled() || !nhl3on3::vr::HoldFrame()) {
+    HoldFrameRate();
+  }
   original(ctx, base);
 }
 
@@ -770,7 +768,7 @@ float OnlineAttack() {
 }
 
 // Returns the world up axis.
-Vec3 Apply(uint8_t* matrix) {
+Vec3 Apply(uint8_t* matrix, bool map_sticks = true) {
   using Clock = std::chrono::steady_clock;
   State& state = g_state;
   const Clock::time_point now = Clock::now();
@@ -832,7 +830,7 @@ Vec3 Apply(uint8_t* matrix) {
 
   const Vec3 screen_up =
       attack == 0.0f && NHL3_CFG(topdown_direction) == "reverse" ? state.rink_long * -1.0f : state.rink_long;
-  const bool classic = NHL3_CFG(portrait_camera) == "classic" && !nhl3on3::vr::Enabled();
+  const bool classic = NHL3_CFG(portrait_camera) == "classic";
   const double tilt_degrees = classic ? NHL3_CFG(classic_tilt) : NHL3_CFG(topdown_tilt);
   const float tilt = float(std::clamp(tilt_degrees, 0.0, 80.0) * 3.14159265358979 / 180.0);
   const float zoom = float(std::clamp(
@@ -866,7 +864,9 @@ Vec3 Apply(uint8_t* matrix) {
   const Vec3 new_up = state.world_up * std::sin(tilt) + screen_up * std::cos(tilt);
   const Vec3 new_right = Cross(new_up, new_at) * state.handedness;
   const Vec3 new_pos = screen_up * state.follow + new_at * -(state.distance * zoom);
-  if (!IsPlaceholder(right, up, at) && !Near(at, state.written_at)) {
+  if (!map_sticks) {
+    // VR: they follow where the player stands.
+  } else if (!IsPlaceholder(right, up, at) && !Near(at, state.written_at)) {
     UpdateStickMap(state.world_up, right, up, at, new_right, screen_up);
   } else if (Near(at, state.written_at)) {
     // The game's camera didn't move since the last frame: same map, still live.
@@ -928,41 +928,20 @@ void PublishRoof(const uint8_t* camera, const Vec3& world_up, float window_w, fl
   g_roof.updated = std::chrono::steady_clock::now();
 }
 
-// VR: the camera at a tracked eye, with the rink as a model on a table in
-// front of the player. The headset's seated space (x right, y up, -z ahead)
-// maps to the rink as the top-down view shows it: ahead is the end at the top
-// of that view, so the sticks work the same way.
-void ApplyEye(uint8_t* matrix, const nhl3on3::vr::EyeView& eye) {
-  float scale, centre[3];
-  nhl3on3::vr::TableTransform(scale, centre);
+// VR: the camera where the head is. The renderer draws the eyes itself, so this only decides what
+// the game leaves out as not seen, how much detail things have and which way flat ones face.
+// `ahead_axis` is the end of the rink that is ahead of the player when the match starts.
+void ApplyHead(uint8_t* matrix, const nhl3on3::vr::HeadInRink& head, const Vec3& ahead_axis) {
   const Vec3 up_axis = g_state.world_up;
-  const Vec3 ahead_axis =
-      OnlineAttack() == 0.0f && NHL3_CFG(topdown_direction) == "reverse" ? g_state.rink_long * -1.0f : g_state.rink_long;
-  // The camera's right row points to the left of the screen (RenderWare), so
-  // the player's right is the top-down camera's right row reversed.
+  // The camera's right row points to the left of the screen (RenderWare), so the player's right is
+  // the top-down camera's right row reversed.
   const Vec3 left_axis = Cross(ahead_axis, up_axis * -1.0f) * g_state.handedness;
-  auto to_game = [&](float x, float y, float z) {
-    return left_axis * -x + up_axis * y + ahead_axis * -z;
-  };
-  // v + 2 w (q x v) + 2 q x (q x v), q = (x, y, z).
-  const Vec3 q{eye.orientation[0], eye.orientation[1], eye.orientation[2]};
-  const float w = eye.orientation[3];
-  auto rotate = [&](const Vec3& v) {
-    const Vec3 t = Cross(q, v) * 2.0f;
-    return v + t * w + Cross(q, t);
-  };
-  const Vec3 xr_up = rotate(Vec3{0.0f, 1.0f, 0.0f});
-  const Vec3 xr_ahead = rotate(Vec3{0.0f, 0.0f, -1.0f});
-  const Vec3 at = to_game(xr_ahead[0], xr_ahead[1], xr_ahead[2]);
-  const Vec3 up = to_game(xr_up[0], xr_up[1], xr_up[2]);
-  const Vec3 right = Cross(up, at) * g_state.handedness;
-  const Vec3 pos = to_game((eye.position[0] - centre[0]) / scale,
-                           (eye.position[1] - centre[1]) / scale,
-                           (eye.position[2] - centre[2]) / scale);
-  StoreRow(matrix, 0, right);
+  auto to_game = [&](const float v[3]) { return left_axis * -v[0] + up_axis * v[1] + ahead_axis * v[2]; };
+  const Vec3 at = to_game(head.ahead), up = to_game(head.up);
+  StoreRow(matrix, 0, Cross(up, at) * g_state.handedness);
   StoreRow(matrix, 1, up);
   StoreRow(matrix, 2, at);
-  StoreRow(matrix, 3, pos);
+  StoreRow(matrix, 3, to_game(head.position));
   g_state.written_at = at;
 }
 
@@ -1005,6 +984,16 @@ namespace nhl3on3 {
 void RemapPadSticks(uint8_t* base, uint32_t state) {
   if (!state) {
     return;
+  }
+  if (vr::Enabled()) {
+    // X_INPUT_STATE: buttons at +4, then the triggers and the sticks.
+    uint8_t* pad = base + state + 4;
+    auto axis = [&](int offset) { return float(int16_t(uint16_t(pad[offset] << 8 | pad[offset + 1]))) / 32767.0f; };
+    constexpr uint8_t kBothSticks = 0xC0;
+    if (vr::PadGesture((pad[1] & kBothSticks) == kBothSticks, axis(6), axis(10))) {
+      std::memset(pad, 0, 12);
+      return;
+    }
   }
   float m[4];
   bool turned;
@@ -1066,21 +1055,46 @@ constexpr double kTopdownWindowWidth = 2.0 / 3.0;
 void Nhl3on3GameCameraWindowHook(PPCRegister& r25, PPCRegister& f0, PPCRegister& f1,
                                  PPCRegister& f13) {
   if (nhl3on3::vr::Enabled()) {
-    nhl3on3::vr::EyeView eye;
+    nhl3on3::vr::HeadInRink head;
     uint8_t* const membase = nhl3on3::GuestBase();
     if (!membase || std::fabs(float(f1.f64) - float(kNativeAspect)) >= 0.001f ||
-        !nhl3on3::vr::FrameEye(eye)) {
+        !nhl3on3::vr::Head(head)) {
       return;
     }
+    using namespace topdown;
     uint8_t* camera = membase + r25.u32;
-    const topdown::Vec3 world_up = topdown::Apply(camera);
-    topdown::ApplyEye(camera, eye);
-    f13.f64 = double(eye.tan_x);
-    f0.f64 = double(eye.tan_y);
-    g_vr_cull_tan_x.store(eye.tan_x, std::memory_order_relaxed);
-    g_vr_cull_tan_y.store(eye.tan_y, std::memory_order_relaxed);
-    nhl3on3::vr::NoteStereoFrame();
-    topdown::PublishRoof(camera, world_up, eye.tan_x, eye.tan_y);
+    // The rink stays as it was when the match began: no turn when the teams change ends.
+    static Vec3 ahead{};
+    static std::chrono::steady_clock::time_point last_call;
+    const auto now = std::chrono::steady_clock::now();
+    const bool begins = now - last_call > std::chrono::seconds(1);
+    last_call = now;
+    const Vec3 right = LoadRow(camera, 0), up = LoadRow(camera, 1), at = LoadRow(camera, 2);
+    const Vec3 written = g_state.written_at;
+    Apply(camera, false);
+    if (begins) {
+      const float attack = OnlineAttack();
+      ahead = attack != 0.0f && std::fabs(g_state.rink_long[2]) > 0.5f ? Axis(2, attack) : g_state.rink_long;
+      const float up_axis[3] = {g_state.world_up[0], g_state.world_up[1], g_state.world_up[2]};
+      const float ahead_axis[3] = {ahead[0], ahead[1], ahead[2]};
+      nhl3on3::vr::SetRink(up_axis, ahead_axis);
+    }
+    // Stick up is away from where the player stands.
+    const Vec3 left = Cross(ahead, g_state.world_up * -1.0f) * g_state.handedness;
+    const Vec3 stick_up = left * -head.stick_up[0] + ahead * head.stick_up[1];
+    const Vec3 stick_right = Cross(stick_up, g_state.world_up) * g_state.handedness;
+    static Vec3 stock[3];
+    if (!IsPlaceholder(right, up, at) && !Near(at, written)) {
+      stock[0] = right, stock[1] = up, stock[2] = at;
+    }
+    if (Dot(stock[0], stock[0]) > 0.5f) {
+      // The game's right row points left; a map that turns by other than halves needs the real right.
+      UpdateStickMap(g_state.world_up, stock[0] * -1.0f, stock[1], stock[2], stick_right, stick_up);
+    }
+    ApplyHead(camera, head, ahead);
+    // Wide enough for both eyes and a turn of the head.
+    f13.f64 = f0.f64 = 1.6;
+    g_vr_camera.store(true, std::memory_order_relaxed);
     return;
   }
   if (std::fabs(float(f1.f64) - float(kNativeAspect)) >= 0.001f) {
@@ -1157,15 +1171,13 @@ namespace {
 // at +0 / +4.
 void WidenCullFrustum(uint8_t* frustum) {
   if (nhl3on3::vr::Enabled()) {
-    // The eye's view window, with a margin for head motion before the frame
-    // is shown.
-    const float tans[2] = {g_vr_cull_tan_x.load(std::memory_order_relaxed),
-                           g_vr_cull_tan_y.load(std::memory_order_relaxed)};
-    for (int i = 0; i < 2; ++i) {
+    // Open almost fully: the head may turn before the frame is shown, and whoever stands at the
+    // table sees most of the rink anyway.
+    for (int i = 0; i < 2 && g_vr_camera.load(std::memory_order_relaxed); ++i) {
       uint8_t* angle = frustum + 4 * i;
       const float half = topdown::LoadFloat(angle);
-      if (tans[i] > 0.0f && half > 0.0f && half < 1.5f) {
-        topdown::StoreFloat(angle, std::min(std::max(half, std::atan(tans[i]) * 1.15f), 1.5f));
+      if (half > 0.0f && half < 1.45f) {
+        topdown::StoreFloat(angle, 1.45f);
       }
     }
     return;
@@ -1222,6 +1234,14 @@ void Nhl3on3CullFrustumHook(PPCRegister& r31, PPCRegister& f1) {
 
 // r31 = projected point: x, y in 1280x720 frame pixels (big-endian floats).
 void Nhl3on3ScreenProjectHook(PPCRegister& r31) {
+  if (g_vr_camera.load(std::memory_order_relaxed)) {
+    // Names under the players: a flat label has no place on the table, so they go off the picture.
+    if (uint8_t* const membase = nhl3on3::GuestBase()) {
+      topdown::StoreFloat(membase + r31.u32, -10000.0f);
+      topdown::StoreFloat(membase + r31.u32 + 4, -10000.0f);
+    }
+    return;
+  }
   float kx, ky, cy;
   nhl3on3::UiSqueeze(kx, ky, cy);
   if (kx >= 1.0f && ky >= 1.0f) {

@@ -48,6 +48,11 @@ struct TranslatedShader {
 TranslatedShader TranslateShader(bool vertex, const uint32_t* dwords, size_t count,
                                  bool guest_endian, uint32_t interpolator_mask);
 
+// Vertex shaders translated from now on move their position to another view: `cbuffer VW :
+// register(b1) { float4 vm[4]; float4 vc[6]; float4 vf; }`, the rows of a matrix for the game's clip
+// position, planes that cut it, and in vf.x 0 to leave out the half pixel. For VR.
+void SetViewShaders(bool on);
+
 // Analyses every *.ucode.bin.vert / *.ucode.bin.frag in a directory (the SDK's
 // gpu.xenos.dump_shaders output) and logs the results. For development.
 void SelfTest(const std::string& directory);

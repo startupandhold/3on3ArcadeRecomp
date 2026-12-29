@@ -49,6 +49,8 @@
 #include "nhl3on3_gpu.h"
 #include "nhl3on3_settings.h"
 #include "nhl3on3_shader_library.h"
+#include "nhl3on3_ui.h"
+#include "nhl3on3_vr.h"
 #include "nhl3on3_xenos_hlsl.h"
 #endif
 
@@ -553,11 +555,16 @@ class Renderer {
     // NHL3_GPU_API overrides the setting; "none" fails, to test what happens then.
     const std::string api = Env("NHL3_GPU_API") ? Env("NHL3_GPU_API") : GetConfig().native_renderer_api.Get();
     if (api == "none") return false;
-    if (api != "vulkan") gpu_ = gpu::CreateD3D12Device(desc);
+    if (api != "vulkan" || vr::Enabled()) gpu_ = gpu::CreateD3D12Device(desc);
     if (!gpu_) gpu_ = gpu::CreateVulkanDevice(desc);
     if (!gpu_ && api == "vulkan") gpu_ = gpu::CreateD3D12Device(desc);
     if (!gpu_) return false;
     REXLOG_INFO("[native] drawing with {}", gpu_->name());
+    if (vr::Enabled() && gpu_->NativeDevice()) {
+      vr_ = true;
+      SetViewShaders(true);
+      vr::Start(gpu_->NativeDevice(), gpu_->NativeQueue());
+    }
     ready_ = true;
     return true;
   }
@@ -1774,7 +1781,7 @@ class Renderer {
     const uint32_t surface = Be32(target + dev::kSurfaceInfo);
     const bool scene_surface = (surface >> 16 & 3) != 0, frame_wide = (surface & 0x3FFF) == 1280;
     scene_drawn_ = scene_drawn_ || scene_surface;
-    bool flat = ps->flat && frame_wide && (flat_x_ < 1.0f || flat_y_ < 1.0f);
+    bool flat = ps->flat && frame_wide && (vr_ || flat_x_ < 1.0f || flat_y_ < 1.0f);
     float cut[4] = {};
     if (roof_cut_ && scene_surface && frame_wide && !ps->flat) std::memcpy(cut, roof_, sizeof(cut));
     static const bool no_half_pixel = Env("NHL3_NO_HALF_PIXEL") != nullptr;  // to compare
@@ -1812,6 +1819,8 @@ class Renderer {
       for (const auto& t : ps->meta.textures) detailed = detailed || (bound[t.slot] && bound[t.slot]->width >= 640);
       if (!detailed && x0 <= 0.5f && y0 <= 0.5f && x1 >= 1279.5f && y1 >= 719.5f) flat = false;
     }
+
+    const bool panel = flat;  // VR: onto the panel over the rink
 
     {
       if (Tracing()) {
@@ -2323,6 +2332,11 @@ if (user) {
     call.vs_constants = vs_constants;
     call.ps_constants = ps_constants;
     call.constants_size = kConstantsAligned;
+    if (vr_) {
+      call.view_constants = SameView();
+      if (call.view_constants == SIZE_MAX) return Drop(10);
+      call.bind_only = stereo_ && frame_wide && scene_surface && !ps->flat;  // only the eyes show it
+    }
     static const int white_slot = Env("NHL3_WHITE_SLOT") ? std::atoi(Env("NHL3_WHITE_SLOT")) : -1;
     for (const Program* program : {vs, ps}) {
       for (const auto& t : program->meta.textures) {
@@ -2413,7 +2427,214 @@ if (user) {
       gpu_->Draw(call);
     }
     ++draws_drawn_;
+    if (vr_ && frame_wide && call.table) {
+      const bool scene = scene_surface && !ps->flat;
+      if (scene || (panel && !scene_surface)) {
+        float camera[4][4];
+        for (uint32_t i = 0; i < 16; ++i) {
+          camera[i / 4][i % 4] = prepared ? std::bit_cast<float>(prepared->constants[0][i]) : BeFloat(d + dev::kVsConstants + i * 4);
+        }
+        Layer layer = scene ? Layer::kScene : Layer::kPanel;
+        const uint32_t vertices = user && user->stride >= 8 ? uint32_t(user->size / user->stride) : 0;
+        if (!scene && vertices && !MenuOpen()) {
+          const uint8_t* at = user->bytes ? user->bytes : base + user->data;
+          float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+          for (uint32_t i = 0; i < vertices; ++i) {
+            const float x = BeFloat(at + i * user->stride), y = BeFloat(at + i * user->stride + 4);
+            auto row = [&](int r) { return camera[r][0] * x + camera[r][1] * y + camera[r][3]; };
+            const float w = row(3) != 0.0f ? row(3) : 1.0f;
+            x0 = std::min(x0, row(0) / w), x1 = std::max(x1, row(0) / w);
+            y0 = std::min(y0, row(1) / w), y1 = std::max(y1, row(1) / w);
+          }
+          if (vr::InScoreBox(x0, y0, x1, y1)) layer = Layer::kScore;
+        }
+        gpu::DrawCall again = call;
+        if (!scene) {  // made for the picture without multisampling; the eyes have it
+          again.pipeline = GetPipeline(vs, ps, blend, mask, depth_control, mode_control, Be32(d + dev::kStencilRefMask),
+                                       native && prepared->strip, SamplesOf(2u << 16), false, Be32(d + dev::kColorControl) & 15);
+        }
+        if (again.pipeline) Record(again, layer, camera, bound);
+      }
+    }
   }
+  // VR ----------------------------------------------------------------------------------------------
+  // A match's scene and its 2D draws are kept until the frame is done, then drawn again for each eye.
+  // Every scene draw's shader starts with the world to clip matrix in c0-c3 (some with an object's
+  // place in it), so moving the finished clip position to the eye moves all of them alike.
+  enum class Layer { kScene, kPanel, kScore };
+  struct Recorded {
+    gpu::DrawCall call;
+    Layer layer;
+    std::vector<std::shared_ptr<gpu::Texture>> textures;  // alive until they are drawn again
+  };
+  using Camera = std::array<float, 16>;
+
+  struct ViewConstants {
+    float view[4][4];
+    float cut[vr::kCuts][4];
+    float half_pixel, unused[3];
+  };
+
+  size_t UploadView(const vr::EyeTransform& transform, bool half_pixel) {
+    const Upload up = gpu_->Alloc(256, 256);
+    if (!up.cpu) return SIZE_MAX;
+    ViewConstants c{};
+    std::memcpy(c.view, transform.view, sizeof(c.view));
+    std::memcpy(c.cut, transform.cut, sizeof(c.cut));
+    c.half_pixel = half_pixel ? 1.0f : 0.0f;
+    std::memcpy(up.cpu, &c, sizeof(c));
+    return up.offset;
+  }
+
+  // The constants that change nothing, for the game's own picture.
+  size_t SameView() {
+    if (same_view_ == SIZE_MAX) {
+      vr::EyeTransform same{};
+      for (int i = 0; i < 4; ++i) same.view[i][i] = 1.0f;
+      same_view_ = UploadView(same, true);
+    }
+    return same_view_;
+  }
+
+  void Record(const gpu::DrawCall& call, Layer layer, const float (&camera)[4][4], const CachedTexture* const* bound) {
+    Recorded& r = recorded_.emplace_back();
+    r.call = call;
+    r.layer = layer;
+    for (uint32_t i = 0; i < kTextureSlots; ++i) {
+      if (bound[i] && bound[i]->resource) r.textures.push_back(bound[i]->resource);
+    }
+    if (layer == Layer::kScene) {
+      Camera key;
+      std::memcpy(key.data(), camera, sizeof(key));
+      ++cameras_[key];
+    }
+  }
+
+  // The table and the floor.
+  static constexpr char kRoomHlsl[] = R"(
+struct V { float4 p : SV_Position; float3 color : TEXCOORD0; float3 normal : TEXCOORD1; float3 at : TEXCOORD2; };
+#ifdef VERTEX
+cbuffer VW : register(b1) { float4 vm[4]; };
+ByteAddressBuffer vb : register(t0, space1);
+V main(uint id : SV_VertexID) {
+  V o;
+  o.at = asfloat(vb.Load3(id * 36));
+  o.color = asfloat(vb.Load3(id * 36 + 12));
+  o.normal = asfloat(vb.Load3(id * 36 + 24));
+  float4 p = float4(o.at, 1);
+  o.p = float4(dot(vm[0], p), dot(vm[1], p), dot(vm[2], p), dot(vm[3], p));
+  return o; }
+#else
+float4 main(V i) : SV_Target {
+  float3 c = i.color;
+  if (i.normal.y > 1.5) {  // the floor: a grid of half metres that fades out
+    float2 g = i.at.xz * 2;
+    float2 l = abs(frac(g - 0.5) - 0.5) / max(fwidth(g), 1e-5);
+    c += 0.07 * saturate(1.5 - min(l.x, l.y));
+    return float4(c * saturate(1.3 - length(i.at.xz) / 5), 1);
+  }
+  return float4(c * (0.75 + 0.35 * abs(i.normal.x) + 0.15 * i.normal.z), 1);
+}
+#endif
+)";
+
+  gpu::Pipeline* RoomPipeline(uint32_t samples) {
+    if (!room_pipeline_) {
+      std::string error;
+      const auto vs = gpu_->CompileShader(std::string("#define VERTEX\n") + kRoomHlsl, true, error);
+      const auto ps = gpu_->CompileShader(kRoomHlsl, false, error);
+      if (vs.empty() || ps.empty()) {
+        REXLOG_ERROR("VR: room shader: {}", error);
+        return nullptr;
+      }
+      room_vs_ = gpu_->CreateShader(vs, true), room_ps_ = gpu_->CreateShader(ps, false);
+      gpu::PipelineDesc desc;
+      desc.vs = room_vs_.get(), desc.ps = room_ps_.get();
+      desc.blend = 0x00010001;
+      desc.depth_control = 0x36;  // test and write, less or equal
+      desc.samples = samples;
+      room_pipeline_ = gpu_->CreatePipeline(desc);
+    }
+    return room_pipeline_.get();
+  }
+
+  void DrawRoom(size_t view_constants, float width, float height) {
+    gpu::Pipeline* pipeline = RoomPipeline(eye_target_->samples);
+    const Upload vertices = gpu_->Alloc(sizeof(vr::RoomVertex) * vr::kRoomVertices, 16);
+    const Upload indices = gpu_->Alloc(4 * vr::kRoomVertices, 4);
+    if (!pipeline || !vertices.cpu || !indices.cpu) return;
+    std::vector<vr::RoomVertex> room(vr::kRoomVertices);
+    const uint32_t count = uint32_t(vr::Room(room.data()));
+    if (!count) return;
+    std::memcpy(vertices.cpu, room.data(), count * sizeof(vr::RoomVertex));
+    for (uint32_t i = 0; i < count; ++i) std::memcpy(indices.cpu + i * 4, &i, 4);
+    gpu::DrawCall call;
+    call.pipeline = pipeline;
+    call.vs_constants = call.ps_constants = call.view_constants = view_constants;
+    call.vertices[0].offset = vertices.offset, call.vertices[0].size = count * sizeof(vr::RoomVertex);
+    call.vertex_buffers = 1;
+    call.width = width, call.height = height;
+    call.indices = indices.offset, call.index_count = count, call.wide_indices = true;
+    gpu_->Draw(call);
+  }
+
+  // False: this frame has no match in it, or the headset does not track.
+  bool RenderEyes(vr::Eyes& eyes) {
+    if (cameras_.empty() || !vr::GetEyes(eyes)) return false;
+    const auto most = std::max_element(cameras_.begin(), cameras_.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    float game[4][4];
+    std::memcpy(game, most->first.data(), sizeof(game));
+    // Menus have a few 3D draws too; a match's camera is shared by most of its draws.
+    if (most->second < 20) return false;
+    if (!eye_target_ || eye_target_->width != eyes.width || eye_target_->height != eyes.height) {
+      eye_target_ = gpu_->CreateRenderTarget(eyes.width, eyes.height, SamplesOf(2u << 16));
+      for (auto& texture : eye_textures_) texture = gpu_->CreateTexture({eyes.width, eyes.height, 1, false, gpu::Format::kRGBA8, gpu::kIdentitySwizzle, true});
+      if (!eye_target_ || !eye_textures_[0] || !eye_textures_[1]) {
+        REXLOG_ERROR("VR: no memory for {}x{} eyes; VR is off", eyes.width, eyes.height);
+        vr_ = false;
+        return false;
+      }
+      REXLOG_INFO("VR: drawing {}x{} for each eye, {} samples", eyes.width, eyes.height, eye_target_->samples);
+    }
+    const float width = float(eyes.width), height = float(eyes.height);
+    for (int eye = 0; eye < 2; ++eye) {
+      vr::EyeTransform scene, panel, room;
+      if (!vr::FromGame(eyes.view[eye], game, scene)) return false;
+      vr::FromPanel(eyes.view[eye], panel);
+      vr::FromRoom(eyes.view[eye], room);
+      const size_t views[] = {UploadView(scene, false), UploadView(panel, false)};
+      const size_t room_view = UploadView(room, false);
+      if (views[0] == SIZE_MAX || views[1] == SIZE_MAX || room_view == SIZE_MAX) return false;
+      gpu_->SetTarget(*eye_target_);
+      gpu::ClearCall clear;
+      clear.color = clear.depth = clear.stencil = true;
+      clear.right = int32_t(eyes.width), clear.bottom = int32_t(eyes.height);
+      clear.rgba[0] = 0.015f, clear.rgba[1] = 0.02f, clear.rgba[2] = 0.035f, clear.rgba[3] = 1.0f;
+      gpu_->Clear(*eye_target_, clear);
+      DrawRoom(room_view, width, height);
+      auto draw = [&](Layer layer, size_t view_constants) {
+        for (const Recorded& r : recorded_) {
+          if (r.layer != layer) continue;
+          gpu::DrawCall call = r.call;
+          call.bind_only = false;
+          call.view_constants = view_constants;
+          call.x = call.y = 0.0f;
+          call.width = width, call.height = height;
+          gpu_->Draw(call);
+        }
+      };
+      draw(Layer::kScene, views[0]);
+      for (int side = 0; side < vr::kSignSides; ++side) {
+        vr::EyeTransform sign;
+        if (!vr::FromSign(eyes.view[eye], side, sign)) continue;
+        if (const size_t at = UploadView(sign, false); at != SIZE_MAX) draw(Layer::kScore, at);
+      }
+      draw(Layer::kPanel, views[1]);
+      gpu_->CopyTarget(*eye_target_, *eye_textures_[eye], {false, 0, eye_target_->samples, 1.0f});
+    }
+    return true;
+  }
+
   // One guest frame done: present what was drawn.
   void Present(uint64_t frame_number) {
     perf::Scope scope(perf::kPresent);
@@ -2431,15 +2652,32 @@ if (user) {
     // The last full-size resolved texture is the frame the guest finished.
     const auto front = resolved_.find(front_);
     const auto [width, height] = WindowSize();
+    const gpu::Texture* picture = front != resolved_.end() && front->second.usable ? front->second.resource.get() : nullptr;
+    vr::Eyes eyes;
+    const bool stereo = stereo_ = vr_ && RenderEyes(eyes);
+    std::unique_lock<std::mutex> vr_lock;
+    if (vr_) {
+      vr_lock = std::unique_lock(vr::QueueMutex());
+      if (stereo) {
+        picture = eye_textures_[0].get();
+        vr::Submit(gpu_->NativeTexture(*eye_textures_[0]), gpu_->NativeTexture(*eye_textures_[1]), &eyes);
+      } else if (picture && !scene_drawn_) {
+        vr::Submit(gpu_->NativeTexture(*picture), nullptr, nullptr);
+      }
+    }
     {
       perf::Scope swap(perf::kSwap);
       static const bool no_vsync = Env("NHL3_NO_VSYNC") != nullptr;  // for measuring
       const PresentMode mode = no_vsync ? PresentMode::kNoWait : CurrentPresentMode();
-      if (!gpu_->Present(front != resolved_.end() && front->second.usable ? front->second.resource.get() : nullptr, width, height, mode)) {
+      if (!gpu_->Present(picture, width, height, mode)) {
         REXLOG_ERROR("[native] the graphics device is lost; drawing stops");
         ready_ = false;
       }
     }
+    if (vr_lock) vr_lock.unlock();
+    recorded_.clear();
+    cameras_.clear();
+    same_view_ = SIZE_MAX;
     dumps_this_frame_ = 0;
     frame_open_ = false;
     scene_drawn_ = false;
@@ -3773,6 +4011,14 @@ if (user) {
   float flat_x_ = 1.0f, flat_y_ = 1.0f, flat_centre_y_ = 360.0f;  // what 2D draws are scaled by
   bool scene_drawn_ = false, roof_cut_ = false;                    // in this frame
   float roof_[4] = {};
+  bool vr_ = false, stereo_ = false;  // on; the last frame was drawn for the eyes
+  std::vector<Recorded> recorded_;  // this frame's
+  std::map<Camera, uint32_t> cameras_;  // and its cameras, with how many draws have each
+  size_t same_view_ = SIZE_MAX;
+  std::unique_ptr<gpu::RenderTarget> eye_target_;
+  std::shared_ptr<gpu::Texture> eye_textures_[2];
+  std::unique_ptr<gpu::Shader> room_vs_, room_ps_;
+  std::unique_ptr<gpu::Pipeline> room_pipeline_;
   uint32_t front_ = 0;  // last full-size resolve destination: the finished frame
   int main_draws_logged_ = 0;
   std::vector<uint32_t> used_slots_;
