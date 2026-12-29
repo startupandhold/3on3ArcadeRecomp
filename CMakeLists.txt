@@ -192,6 +192,8 @@ target_include_directories(nhl3on3-username BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/launcher/thirdparty/vulkan-headers")
 target_compile_definitions(nhl3on3-username PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
 target_link_libraries(nhl3on3-username PRIVATE SDL3::SDL3)
+# Text input for the game's on-screen keyboard (the SDK's window is SDL's).
+target_link_libraries(nhl3on3_common PRIVATE SDL3::SDL3)
 set_target_properties(nhl3on3-username PROPERTIES
     WIN32_EXECUTABLE ON
     BUILD_RPATH "$ORIGIN"

@@ -3,7 +3,9 @@
 // (stdvirkb): Backspace, Enter, Shift, Caps Lock, Escape and Space by virtual
 // key, anything else by its character. While that keyboard is shown, keys
 // typed on the PC are queued here as such keystrokes, and kept from the
-// keyboard-as-controller emulation.
+// keyboard-as-controller emulation. The window only reports characters while
+// text input is on, which the SDK does for its own overlays alone, so it is
+// turned on here for as long as that keyboard is shown.
 
 #include "nhl3on3_chat_keyboard.h"
 
@@ -14,9 +16,16 @@
 #include <mutex>
 #include <string_view>
 
+#include <SDL3/SDL_clipboard.h>
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_stdinc.h>
+
 #include <rex/bit.h>
 #include <rex/input_keys.h>
 #include <rex/logging/log_category.h>
+#include <rex/platform/native_window.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/ui_system.h>
 
@@ -28,7 +37,7 @@ using rex::VirtualKey;
 
 constexpr uint8_t kDevTypeKeyboard = 2;
 constexpr uint16_t kKeystrokeKeyDown = 0x0001;
-constexpr size_t kMaxQueued = 64;
+constexpr size_t kMaxQueued = 256;  // the longest chat line
 // The game keeps one typed character until the keyboard has taken it, and
 // drops any keystroke it polls meanwhile; it polls and consumes once a frame.
 constexpr auto kKeystrokeInterval = std::chrono::milliseconds(40);
@@ -43,6 +52,7 @@ std::mutex g_mutex;
 std::deque<Keystroke> g_queue;
 std::chrono::steady_clock::time_point g_last_pop;
 rex::ScopeGuard g_listener_guard;
+rex::ui::IUISystem* g_ui = nullptr;  // under g_mutex
 
 void StoreBE16(uint8_t* p, uint16_t v) {
   p[0] = uint8_t(v >> 8);
@@ -56,6 +66,52 @@ void Queue(uint16_t virtual_key, uint16_t unicode) {
   }
 }
 
+void QueueCharacter(uint32_t c) {
+  if (c < 0x20 || c > 0xFFFF || c == 0x7F) {
+    return;
+  }
+  // Only Space goes by virtual key; 0 keeps a character from being read as
+  // one of the function keys.
+  Queue(c == ' ' ? uint16_t(VirtualKey::kSpace) : 0, uint16_t(c));
+}
+
+void Paste() {
+  char* text = SDL_GetClipboardText();
+  if (!text) {
+    return;
+  }
+  const char* it = text;
+  while (const uint32_t c = SDL_StepUTF8(&it, nullptr)) {
+    QueueCharacter(c);
+  }
+  SDL_free(text);
+}
+
+// Turns the window's text input on or off. Any thread.
+void SetTextInput(bool on) {
+  std::lock_guard lock(g_mutex);
+  if (!g_ui) {
+    return;
+  }
+  g_ui->PostTask([ui = g_ui, on] {
+    const auto window = ui->GetNativeWindow();
+    if (!window || !window->sdl) {
+      return;
+    }
+    auto* sdl = static_cast<SDL_Window*>(window->sdl);
+    if (on) {
+      // The game shows a keyboard already; no second one from the system.
+      SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
+      if (!SDL_StartTextInput(sdl)) {
+        REXLOG_WARN("[ui] the window takes no text input: {}", SDL_GetError());
+      }
+    } else {
+      SDL_StopTextInput(sdl);
+      SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
+    }
+  });
+}
+
 class Listener : public rex::ui::IUIEventListener {
  public:
   void OnUIEvent(const rex::ui::UIEvent&) override {}
@@ -65,6 +121,12 @@ class Listener : public rex::ui::IUIEventListener {
       return;
     }
     if (e.type == rex::InputEvent::Type::kKeyDown) {
+      if (e.key == VirtualKey::kV && rex::HasFlags(e.modifiers, KeyModifiers::kCtrl) &&
+          !rex::HasFlags(e.modifiers, KeyModifiers::kAlt)) {
+        Paste();
+        e.handled = true;
+        return;
+      }
       if (rex::HasFlags(e.modifiers, KeyModifiers::kAlt) ||
           rex::HasFlags(e.modifiers, KeyModifiers::kCtrl)) {
         return;
@@ -79,13 +141,7 @@ class Listener : public rex::ui::IUIEventListener {
       // Characters arrive as kKeyChar.
       e.handled = true;
     } else if (e.type == rex::InputEvent::Type::kKeyChar) {
-      const uint32_t c = e.character;
-      if (c < 0x20 || c > 0xFFFF || c == 0x7F) {
-        return;
-      }
-      // Only Space goes by virtual key; 0 keeps a character from being read as
-      // one of the function keys.
-      Queue(c == ' ' ? uint16_t(VirtualKey::kSpace) : 0, uint16_t(c));
+      QueueCharacter(e.character);
       e.handled = true;
     }
   }
@@ -97,10 +153,14 @@ Listener g_listener;
 
 void Attach(rex::ui::IUISystem& ui) {
   g_listener_guard = ui.AddEventListener(g_listener);
+  std::lock_guard lock(g_mutex);
+  g_ui = &ui;
 }
 
 void Detach() {
   g_listener_guard.Reset();
+  std::lock_guard lock(g_mutex);
+  g_ui = nullptr;
 }
 
 void NoteUiTrace(std::string_view text) {
@@ -115,6 +175,7 @@ void NoteUiTrace(std::string_view text) {
   if (g_shown.exchange(shown) == shown) {
     return;
   }
+  SetTextInput(shown);
   if (!shown) {
     std::lock_guard lock(g_mutex);
     g_queue.clear();

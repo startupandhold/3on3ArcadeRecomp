@@ -96,6 +96,12 @@ def lobby_fields(body):
     return fields
 
 
+def quoted(text):
+    """A value the game reads whole: it ends an unquoted one at the first
+    space, and takes %XX for a character inside quotes."""
+    return '"%s"' % text.replace("%", "%25").replace('"', "%22")
+
+
 def sanitize(value, limit=64):
     """Strips characters that would break the KEY=VALUE framing."""
     return "".join(c for c in value if c not in "\0\n\r=")[:limit]
@@ -885,7 +891,9 @@ class Lobby:
         client.send(lobby_frame(b"mesg", {k: v for k, v in request.items() if k != "MADDR"}))
         if not client.chat_allowed(time.monotonic()):
             return
-        text = "".join(c for c in request.get("TEXT", "") if c not in "\0\n\r\t")[:256]
+        # The game sends some characters as %XX.
+        text = re.sub("%([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), request.get("TEXT", ""))
+        text = "".join(c for c in text if c not in "\0\n\r\t")[:256]
         attr = sanitize(request.get("ATTR", ""), 16)
         priv = request.get("PRIV")
         words = text.split()
@@ -893,7 +901,7 @@ class Lobby:
             self.invite(client, words[1:], attr)
             return
         frame = lobby_frame(b"+msg", {
-            "F": attr + "P" if priv else attr or "Z", "T": text, "N": client.persona, "U": "",
+            "F": attr + "P" if priv else attr or "Z", "T": quoted(text), "N": client.persona, "U": "",
         }, sep="\t")
         if priv:
             targets = [c for c in self.clients
@@ -909,7 +917,7 @@ class Lobby:
         """A chat line only `client` sees. Must not set the private "P" bit on
         F: the room only surfaces EVENT_LOBBY_ROOM_CHATMESSAGE for public
         messages, so invite notices with F=CP never appeared in chat."""
-        client.send(lobby_frame(b"+msg", {"F": attr or "C", "T": text[:256], "N": sender,
+        client.send(lobby_frame(b"+msg", {"F": attr or "C", "T": quoted(text[:256]), "N": sender,
                                           "U": ""}, sep="\t"))
 
     def invited_to(self, game, client):

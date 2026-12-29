@@ -406,6 +406,14 @@ class LobbyTests(Base):
         sent = [d for d in players[1].writer.data if d.startswith(b"+msg")]
         self.assertEqual(len(sent), lobby_mod.CHAT_LIMIT)
 
+    def test_chat_text_arrives_whole(self):
+        players = [self.client("10.66.0.%d" % i) for i in (1, 2)]
+        Game({}, players, ranked=False)
+        self.lobby.chat(players[0], {"TEXT": 'Say %22hi%22 50%25 a%3db%09%0a, ok?'})
+        sent = [d for d in players[1].writer.data if d.startswith(b"+msg")]
+        self.assertEqual(len(sent), 1)
+        self.assertIn(b'\tT="Say %22hi%22 50%25 a=b, ok?"\t', sent[0])
+
     def test_backpressure_drops_client(self):
         c = self.client("10.66.0.1")
         c.writer.transport.buffered = lobby_mod.SEND_BUFFER_LIMIT + 1
