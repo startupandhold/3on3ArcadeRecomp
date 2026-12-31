@@ -58,7 +58,8 @@ TYPES = ("all_around", "fast", "strong")
 # cPbu (players) fields.
 FIRST, LAST, BIRTHPLACE = "PedH", "RMbQ", "JzFM"
 ID, ASSET_ID, KEY = "Nzao", "rnOl", "zIBw"
-FACE = "DaPp"  # face / portrait asset id; featured stars use FACE == ID
+FACE = "DaPp"  # head model id, not always the player's own ID (Huselius, 395, has 10057)
+SPARE_HEAD = 10032  # for the few stars whose own head is not in the arcade game
 TEAM, NHL_TEAM = "BSXd", "WBbd"  # NHL_TEAM is team + 1, or 0 for a free agent
 POSITION, NUMBER, SHOOTS = "aljv", "tRVs", "pkRG"  # SHOOTS: 0 left, 1 right
 BIRTH_YEAR, BIRTH_MONTH, BIRTH_DAY = "dnFq", "pLKJ", "iwsK"  # year - 1900
@@ -411,7 +412,6 @@ def apply_players(players, roster, has_portrait, log):
             if side not in ("left", "right", "l", "r"):
                 raise ValueError(f"{name}: shoots must be left or right")
             players.set(row, SHOOTS, 0 if side in ("left", "l") else 1)
-        players.set(row, FACE, players.rows[row][ID])
         players.set(row, ASSET_ID, players.rows[row][ID])
         if player.get("birth_date"):
             year, month, day = (int(x) for x in player["birth_date"].split("-"))
@@ -475,6 +475,11 @@ def build(game_dir, roster_path, dry_run):
         else:
             skipped.append(f"{player['first_name']} {player['last_name']}")
     applied = apply_players(players, ready, has_portrait, print)
+    # A head that is not in the archive leaves the face without its texture, orange or red.
+    stars = star_ids(has_portrait)
+    for row, p in enumerate(players.rows):
+        if p[ID] in stars and f"rendering/player/head_{p[FACE]}_0_0_0_cm.rx2" not in archive.index:
+            players.set(row, FACE, SPARE_HEAD)
     for player, row in applied:
         path = os.path.join(roster_dir, player.get("headshot") or "")
         if not os.path.isfile(path):

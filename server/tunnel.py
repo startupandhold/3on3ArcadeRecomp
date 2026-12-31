@@ -21,14 +21,18 @@ Fields in [] are optional (v2, see PROTOCOL_V2.md); missing ones read as 0.
   kData       c->s  u32 dest address, u16 dest port, u16 source port, payload
               s->c  u32 source address, u16 source port, u16 dest port, payload
   kRelay      both  one lockstep relay packet
+  kScreen     c->s  u8 pregame screen (0 none, 1 Select Sides, 2 Starting
+                    Lineups), on change and every second
 The roster is the game's roster pack id (0 = stock) and version its protocol
 version (0 = v1); quick match only pairs equal (roster, version). The token
 is the server's random secret for a virtual address (0 for v1 clients): a
 quiet address only moves to a new endpoint that presents it.
 
-Relay slots bind to the first virtual address that sends for them. A slot
-silent for SLOT_DEAD seconds (or never heard within SLOT_FIRST of the start)
-is dead: its input is filled with "no input" so the others play on.
+Relay slots bind to the first virtual address that sends for them. The input
+of a slot that goes silent is filled with "no input", so the others play on,
+and its frames are kept: it catches up when it comes back. One silent for
+SLOT_REJOIN seconds (SLOT_DEAD if a console is too old to wait that long), or
+that left, is dead for good.
 """
 
 import asyncio
@@ -40,14 +44,15 @@ from collections import deque
 
 log = logging.getLogger("tunnel")
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 TUNNEL_MAGIC = 0x3154484E  # "NHT1"
-K_HELLO, K_WELCOME, K_KEEPALIVE, K_DATA, K_RELAY, K_KEEPALIVE_ACK = 1, 2, 3, 4, 5, 6
+K_HELLO, K_WELCOME, K_KEEPALIVE, K_DATA, K_RELAY, K_KEEPALIVE_ACK, K_SCREEN = 1, 2, 3, 4, 5, 6, 7
 HEADER = struct.Struct("<IB3x")
 VIP_NET = (10 << 24) | (66 << 16)
 PEER_TIMEOUT = 120.0
 # A virtual address whose endpoint has been silent this long may move to a new
-# endpoint (the same player after a NAT mapping change).
+# endpoint (the same player after a NAT mapping change). One that presents the
+# address's token moves it at once.
 REBIND_AFTER = 15.0
 MAX_DATAGRAM = 1500
 RATE_PACKETS = 600  # per second per endpoint
@@ -59,6 +64,9 @@ REGISTER_LOGS = 20  # "registered" lines per minute; the rest are counted
 
 RELAY_MAGIC = 0x3152484E  # "NHR1"
 R_INPUTS, R_FRAMES, R_MESSAGES, R_HASH = 1, 2, 3, 4
+R_STATUS = 5  # s->c: u8 per slot, LIVE, AWAY or GONE
+R_LEAVE = 6  # c->s: this console has left the match
+LIVE, AWAY, GONE = 0, 1, 2
 RELAY_HEADER = struct.Struct("<IBBBB")
 MAX_RELAY_PACKET = 1400
 MAX_SLOTS = 12
@@ -67,7 +75,18 @@ MAX_MESSAGE = 1200
 INPUT_AHEAD = 16  # 2 x the client's kWindow
 MAX_QUEUE = 256  # unacknowledged messages to one slot
 NO_INPUT = (1, b"")
+# A slot that is gone for good: the game takes the player out, on this frame on
+# every console. If nobody else is on that side the match ends. The module for
+# two consoles does not know it.
+GONE_INPUT = (4, b"")
 SLOT_DEAD = 8.0
+# Consoles from REJOIN_VERSION on keep their match through an outage this long.
+SLOT_REJOIN = 60.0
+REJOIN_VERSION = 4
+# A running match no longer waits at all for a slot silent this long (every
+# console sends at least 5 packets a second).
+SLOT_AWAY = 1.0
+STATUS_EVERY = 1.0
 # A frame goes out without a slot's input once another slot's has waited this
 # long for it, so one player's bad connection never freezes the others. The
 # late slot plays "unchanged" for that frame and its own late input is
@@ -76,10 +95,10 @@ SLOT_DEAD = 8.0
 FILL_AFTER = 0.100
 FILL_FROM = 90
 FILL_VERSION = 3
-SLOT_FIRST = 30.0
+SLOT_FIRST = 60.0
 HASH_FRAMES = 32  # frame numbers whose hashes are kept for comparing
 RESEND = 0.020
-MATCH_IDLE = 30.0
+MATCH_IDLE = SLOT_REJOIN + 10.0
 STARTUP_STALL = 10.0  # seconds without a first frame before the slots are logged
 
 
@@ -185,6 +204,7 @@ class Slot:
         self.owed = 0  # frames filled for it whose inputs are still to come
         self.filled = 0
         self.dead = False
+        self.away = False  # silent for SLOT_AWAY
         self.spoof_logged = False
 
 
@@ -202,6 +222,8 @@ class Match:
         self.stall_logged = False
         self.hashes = {}  # frame number -> {slot: hash}
         self.desync_logged = False
+        self.status_sent = None
+        self.status_time = 0.0
 
     @property
     def frames_end(self):
@@ -231,6 +253,31 @@ class Match:
     def send(self, slot, packet):
         self.tunnel.send_relay(slot.vip, bytes(packet))
 
+    def speaks(self, version):
+        """Whether every console still in the match has this protocol version."""
+        return all(self.tunnel.lobby.versions.get(s.vip, 0) >= version
+                   for s in self.slots if not s.dead)
+
+    def live(self):
+        return sum(not s.dead for s in self.slots)
+
+    def send_status(self, now):
+        """Tells the consoles who is live, away or gone: at once when that
+        changes, and now and then in case it got lost."""
+        states = bytes(GONE if s.dead else AWAY if s.away else LIVE for s in self.slots)
+        if states == self.status_sent and now - self.status_time < STATUS_EVERY:
+            return
+        self.status_sent, self.status_time = states, now
+        packet = self.header(R_STATUS) + states
+        for slot in self.slots:
+            # A dropped console that comes back too late learns it is out.
+            if slot.vip and self.tunnel.lobby.versions.get(slot.vip, 0) >= REJOIN_VERSION:
+                self.send(slot, packet)
+
+    def leave(self, index):
+        if not self.slots[index].dead:
+            self.kill(index, "(it left)")
+
     def kill(self, index, why):
         slot = self.slots[index]
         slot.dead = True
@@ -241,17 +288,23 @@ class Match:
                     self.label(index), why)
 
     def check_dead(self, now):
-        """Marks silent slots dead; True once every slot is dead or silent (the
-        match is over: the remaining ones are not counted as dropped)."""
+        """Marks slots away, or dead once they were silent too long; True once
+        every slot is dead or that silent (the match is over: the remaining
+        ones are not counted as dropped)."""
+        limit = SLOT_REJOIN if self.speaks(REJOIN_VERSION) else SLOT_DEAD
         silent = []
         for index, slot in enumerate(self.slots):
             if slot.dead:
                 continue
-            if slot.last_packet and now - slot.last_packet > SLOT_DEAD:
-                silent.append((index, f"after {now - slot.last_packet:.0f}s"))
+            quiet = now - slot.last_packet if slot.last_packet else 0
+            if quiet > SLOT_AWAY and not slot.away:
+                slot.away = True
+                log.info("match %s: %s is not answering", self.key, self.label(index))
+            if quiet > limit:
+                silent.append((index, f"after {quiet:.0f}s"))
             elif not slot.last_packet and now - self.started > SLOT_FIRST:
                 silent.append((index, f"after {now - self.started:.0f}s (never heard)"))
-        if len(silent) == sum(not s.dead for s in self.slots):
+        if len(silent) == self.live():
             return True
         for index, why in silent:
             self.kill(index, why)
@@ -274,7 +327,16 @@ class Match:
         if slot.dead:
             return
         now = time.monotonic()
+        if slot.away:
+            slot.away = False
+            log.info("match %s: %s is back after %.1fs, %d frames behind", self.key,
+                     self.label(slot_index), now - slot.last_packet,
+                     self.frames_end - slot.frames_acked)
         self.last_packet = slot.last_packet = now
+        if kind == R_LEAVE:
+            self.leave(slot_index)
+            self.pump(now)
+            return
         if kind == R_HASH:
             if len(data) >= at + 8:
                 self.note_hash(slot_index, *struct.unpack_from("<II", data, at))
@@ -333,22 +395,25 @@ class Match:
                         ", ".join(f"{self.label(i)} {h:08x}" for i, h in sorted(seen.items())))
 
     def overdue(self, now):
-        """Whether the next frame has waited too long for a late slot."""
-        if self.frames_end < FILL_FROM or any(
-                self.tunnel.lobby.versions.get(s.vip, 0) < FILL_VERSION
-                for s in self.slots if not s.dead):
+        """Whether the next frame has waited too long for a late slot, or
+        waits only for slots that are away."""
+        if self.frames_end < FILL_FROM or not self.speaks(FILL_VERSION):
             return False
         waiting = [s.pending[0][1] for s in self.slots if s.pending]
-        return bool(waiting) and now - min(waiting) >= FILL_AFTER
+        if not waiting:
+            return False
+        return (now - min(waiting) >= FILL_AFTER
+                or all(s.dead or s.away or s.pending for s in self.slots))
 
     def build_frames(self, now):
+        removes = len(self.slots) > 2 and self.speaks(REJOIN_VERSION)
         while all(s.dead or s.pending for s in self.slots) or self.overdue(now):
             frame = []
             for s in self.slots:
                 if s.pending:
                     frame.append(s.pending.popleft()[0])
                     continue
-                frame.append(NO_INPUT)
+                frame.append(GONE_INPUT if s.dead and removes else NO_INPUT)
                 if not s.dead:
                     s.owed += 1
                     s.filled += 1
@@ -399,6 +464,7 @@ class Match:
         if all(s.dead for s in self.slots):
             return
         self.build_frames(now)
+        self.send_status(now)
         end = self.frames_end
         for slot in self.slots:
             if not slot.vip or slot.dead:
@@ -507,7 +573,9 @@ class Tunnel(asyncio.DatagramProtocol):
 
     def movable(self, owner, token, now):
         """Whether a request presenting `token` may take `owner`'s address."""
-        return now - owner.last_seen >= REBIND_AFTER and owner.token in (0, token)
+        if owner.token:
+            return owner.token == token
+        return now - owner.last_seen >= REBIND_AFTER
 
     def register(self, addr, nonce, wanted, version, token, now):
         peer = self.by_addr.get(addr)
@@ -600,6 +668,8 @@ class Tunnel(asyncio.DatagramProtocol):
             self.forwarded += 1
         elif kind == K_RELAY:
             self.relay_received(peer.vip, body)
+        elif kind == K_SCREEN and body:
+            self.lobby.screen_changed(peer.vip, body[0])
 
     def send_relay(self, vip, packet):
         peer = self.by_vip.get(vip)
@@ -621,7 +691,7 @@ class Tunnel(asyncio.DatagramProtocol):
                                    MAX_INPUT if kind == R_INPUTS else MAX_MESSAGE)
                 if items is None:
                     return
-        elif kind != R_HASH:
+        elif kind not in (R_HASH, R_LEAVE):
             return
         # A match in progress no longer needs the lobby (its players' lobby
         # connections may drop); only a new one is found through it.
@@ -639,7 +709,7 @@ class Tunnel(asyncio.DatagramProtocol):
             if count != match.count or slot != bound:
                 return
         else:
-            if kind == R_HASH:
+            if kind in (R_HASH, R_LEAVE):
                 return
             game = self.lobby.game_of_ip(format_ip(vip))
             if not game:
@@ -662,6 +732,14 @@ class Tunnel(asyncio.DatagramProtocol):
         for slot in match.slots:
             if self.vip_match.get(slot.vip, (None,))[0] is match:
                 del self.vip_match[slot.vip]
+        self.lobby.match_over(key)
+
+    def match_of(self, vip):
+        """The running match `vip` still plays in, and its slot index."""
+        match, index = self.vip_match.get(vip, (None, 0))
+        if match and not match.slots[index].dead:
+            return match, index
+        return None, 0
 
     def tick(self, now):
         for key, match in list(self.matches.items()):

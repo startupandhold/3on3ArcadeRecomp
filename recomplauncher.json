@@ -56,6 +56,7 @@
         { "label": "16:9", "set": { "aspect_ratio": "\"16:9\"" } },
         { "label": "16:10", "set": { "aspect_ratio": "\"16:10\"" } },
         { "label": "21:9", "set": { "aspect_ratio": "\"21:9\"" } },
+        { "label": "2.4:1", "set": { "aspect_ratio": "\"2.4:1\"" } },
         { "label": "32:9", "set": { "aspect_ratio": "\"32:9\"" } },
         { "label": "Auto", "set": { "aspect_ratio": "\"auto\"" } }
       ],
@@ -128,6 +129,10 @@
         { "label": "60", "set": { "fps_cap": "\"60\"" } },
         { "label": "90", "set": { "fps_cap": "\"90\"" } },
         { "label": "120", "set": { "fps_cap": "\"120\"" } },
+        { "label": "144", "set": { "fps_cap": "\"144\"" } },
+        { "label": "165", "set": { "fps_cap": "\"165\"" } },
+        { "label": "240", "set": { "fps_cap": "\"240\"" } },
+        { "label": "Match my display", "set": { "fps_cap": "\"display\"" } },
         { "label": "Unlocked", "set": { "fps_cap": "\"unlocked\"" } }
       ],
       "defaults": { "fps_cap": "\"60\"" }

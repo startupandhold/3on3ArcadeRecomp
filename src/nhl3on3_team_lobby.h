@@ -30,6 +30,10 @@ bool IsGoalie(uint32_t index);
 // local one now and then (needs the game thread's context).
 bool PositionsReady(const PPCContext& ctx, uint8_t* base);
 
+// The pregame screen this console is on: 0 none, 1 Select Sides, 2 Starting
+// Lineups. The server lets no one join a game whose host is past the first.
+uint8_t PregameScreen();
+
 // Forgets the position locks once a match's roster is set up.
 void ClearPositions();
 

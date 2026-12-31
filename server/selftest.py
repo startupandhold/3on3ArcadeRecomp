@@ -41,6 +41,10 @@ class Player:
         self.tcp.sendall(lobby_frame(b"pers", {"PERS": name, "MAC": mac}))
         self.buffer = b""
 
+    def keepalive(self):
+        self.udp.sendto(HEADER.pack(TUNNEL_MAGIC, K_KEEPALIVE) + struct.pack("<II", self.vip, 0),
+                        (HOST, 3670))
+
     def frames(self, timeout):
         """Lobby frames received within `timeout` seconds."""
         self.tcp.settimeout(0.2)
@@ -180,6 +184,7 @@ def main():
 
     # Created session: India hosts it and Delta's waiting team play search
     # joins it; Juliett finds it in the Custom Match list and joins it.
+    d.keepalive()  # the server drops players it has not heard for a while
     i, j = Player("India"), Player("Juliett")
     i.frames(0.3)
     i.tcp.sendall(lobby_frame(b"gcre", {"NAME": "India", "SYSFLAGS": 0, "MAXSIZE": 2}))

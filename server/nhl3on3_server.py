@@ -10,10 +10,12 @@ LOG_LEVEL, and on Fly.io FLY_APP_NAME (set by the platform).
 
 import argparse
 import asyncio
+import ctypes
 import logging
 import os
 import signal
 import socket
+import sys
 
 from lobby import Lobby
 from tunnel import Tunnel
@@ -63,6 +65,20 @@ def udp_bind_address(bind):
     return bind
 
 
+def ignore_unreachable(sock):
+    """On Windows a datagram to a player whose game is gone fails the next
+    receive, after which asyncio stops receiving altogether."""
+    if sys.platform != "win32":
+        return
+    returned = ctypes.c_ulong()
+    off = ctypes.c_ulong(0)
+    sio_udp_connreset = 0x9800000C
+    if ctypes.windll.ws2_32.WSAIoctl(ctypes.c_size_t(sock.fileno()), sio_udp_connreset,
+                                     ctypes.byref(off), 4, None, 0, ctypes.byref(returned),
+                                     None, None):
+        log.warning("could not turn off UDP connection resets")
+
+
 async def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -83,7 +99,9 @@ async def main():
     for port in LOBBY_TCP_PORTS:
         servers.append(await asyncio.start_server(lobby.handle, args.bind, port))
     udp_bind = udp_bind_address(args.bind)
-    await loop.create_datagram_endpoint(lambda: tunnel, local_addr=(udp_bind, TUNNEL_UDP_PORT))
+    transport, _ = await loop.create_datagram_endpoint(
+        lambda: tunnel, local_addr=(udp_bind, TUNNEL_UDP_PORT))
+    ignore_unreachable(transport.get_extra_info("socket"))
     log.info("public address %s; lobby tcp %s; tunnel udp %s:%d", ip,
              ",".join(map(str, LOBBY_TCP_PORTS)), udp_bind, TUNNEL_UDP_PORT)
 

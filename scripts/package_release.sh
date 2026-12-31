@@ -81,9 +81,9 @@ if [[ -f $win_build/nhl3on3.exe ]]; then
   name=NHL3on3-$version-windows_64_portable
   dir=$stage_root/$name
   mkdir -p "$dir"
-  require "$win_build/nhl3on3.exe" "$win_build/nhl3on3-username.exe"
+  require "$win_build/nhl3on3.exe" "$win_build/nhl3on3-username.exe" "$win_build/NHL3on3 Launcher.exe"
   require_fresh "$win_build/nhl3on3.exe"
-  cp "$win_build/nhl3on3.exe" "$win_build/nhl3on3-username.exe" "$dir/"
+  cp "$win_build/nhl3on3.exe" "$win_build/nhl3on3-username.exe" "$win_build/NHL3on3 Launcher.exe" "$dir/"
   # 0.14 ships a modular runtime: copy every Release DLL staged next to the game.
   shopt -s nullglob
   win_dlls=("$win_build"/*.dll)
@@ -109,7 +109,8 @@ if [[ -f $win_build/nhl3on3.exe ]]; then
     cp "$dll" "$dir/"
   done
   cp thirdparty/openxr/bin/openxr_loader.dll "$dir/"
-  cp launcher/nhl3on3_launcher.ps1 "launcher/NHL3on3 Launcher.bat" "$dir/"
+  # Older releases' updater reopens this script; it starts the launcher.
+  cp launcher/nhl3on3_launcher.ps1 "$dir/"
   cp release/README-windows.txt "$dir/README.txt"
   cp recomplauncher.json "$dir/recomplauncher.json"
   if [[ -n $vcredist && -d $vcredist ]]; then

@@ -5,6 +5,13 @@ Replies follow the ea-nation-server emulator.
 
 Frames: 4-char command, u32 flags, u32 total length (big-endian), then
 KEY=VALUE text (newline-separated; 'sele' uses spaces), NUL-terminated.
+
+The game's own connection goes through a small proxy in the port
+(src/nhl3on3_lobby_link.cpp), which can lose it and come back without the game
+noticing: it opens each connection with an "rsum" frame, TOKEN=<its secret>
+RECV=<stream bytes it has>, and gets RECV=<stream bytes the server has> back
+(or a status: "gone", the session is over). Both then send on from there. It
+ends a connection the game closed with a "clos" frame.
 """
 
 import asyncio
@@ -55,6 +62,16 @@ PAIR_WAIT = 20.0
 # dropped: the others would wait at Select Sides for a player without a name.
 QUIET = 8.0
 GONE = 16.0
+# A signed-in player whose lobby connection broke keeps their place this long,
+# and this much of what was sent is kept to send again.
+RESUME_WAIT = 60.0
+RESUME_HISTORY = 256 * 1024
+# Pregame screens (see screen_changed).
+SELECT_SIDES, STARTING_LINEUPS = 1, 2
+# A player still on Select Sides this long after the host went on to Starting
+# Lineups will not get there any more, nor one who never got to Select Sides.
+LEFT_BEHIND = 6.0
+NEVER_ARRIVED = 25.0
 CHAT_LIMIT, CHAT_WINDOW = 5, 2.0  # messages per that many seconds, per client
 MAX_CONNECTIONS_PER_IP = 16  # a LAN party or shared NAT has several
 SEND_BUFFER_LIMIT = 1 << 20  # unsent bytes before a client is dropped
@@ -151,6 +168,17 @@ class Client:
         # returned verbatim as OPGUEST. The game maps each "(N)" suffix to a
         # controller, so any other value becomes a guest with no controller.
         self.guest_field = ""
+        self.screen = 0
+        self.screen_since = 0.0
+        self.joined_since = 0.0
+        # Resuming a broken connection (token: "" for one that can't).
+        self.token = ""
+        self.lost_since = None
+        self.buffer = b""  # received, not yet a whole frame
+        self.received = 0  # stream bytes, without the "rsum" frames
+        self.history = bytearray()  # the last stream bytes sent
+        self.history_base = 0
+        self.gone = False
 
     @property
     def name(self):
@@ -208,13 +236,24 @@ class Client:
         if request.get("MADDR"):
             self.maddr = sanitize(request["MADDR"], 256)
 
+    def resume(self, received):
+        """The stream bytes after the first `received`; None if not kept."""
+        at = received - self.history_base
+        return bytes(self.history[at:]) if 0 <= at <= len(self.history) else None
+
     def send(self, frame):
+        if self.token and not self.gone:
+            self.history += frame
+            extra = len(self.history) - RESUME_HISTORY
+            if extra > 0:
+                del self.history[:extra]
+                self.history_base += extra
         if self.writer.is_closing():
             return
         transport = self.writer.transport
         if transport.get_write_buffer_size() > SEND_BUFFER_LIMIT:
             log.info("%s dropped: not reading", self.name)
-            transport.abort()
+            self.lobby.drop(self)
             return
         self.writer.write(frame)
 
@@ -254,13 +293,17 @@ class Game:
         self.prompted = set()
         # Started (gsta) or lost its host: no one else may join.
         self.closed = False
+        # A player left during the match: the others hear of it once it ends.
+        self.held = False
         self.when = datetime.datetime.now()
         for p in self.players:
-            p.game = self
+            p.game, p.joined_since = self, time.monotonic()
 
     def joinable(self, client):
         if self.closed or not self.players or not same_build(self.players[0], client):
             return False
+        if self.players[0].screen == STARTING_LINEUPS:
+            return False  # a newcomer would be stuck on Select Sides
         if self.ranked:
             return len(self.players) < 2
         return (len(self.players) < TEAM_MAX_CONSOLES
@@ -293,6 +336,7 @@ class Lobby:
         # Games still taking players: unranked quick match games and created
         # sessions, until they start or lose their host.
         self.open_games = []
+        self.sessions = {}  # resume token -> Client
 
     # -- queries used by the tunnel/relay --------------------------------
 
@@ -342,8 +386,61 @@ class Lobby:
         for c in list(self.clients):
             if c.game and not c.game.started and (self.silence(c, now) or 0) > GONE:
                 log.info("%s dropped: silent before game %d started", c.name, c.game.id)
-                self.leave_game(c)
-                c.writer.transport.abort()
+                self.drop(c)
+
+    def drop(self, client):
+        """Ends `client`'s session for good."""
+        if client.gone:
+            return
+        client.gone = True
+        self.sessions.pop(client.token, None)
+        self.leave_game(client, quit=False)
+        self.leave_room(client)
+        self.clients.discard(client)
+        self.reindex(client, client.ip)
+        log.log(logging.INFO if client.signed_in else logging.DEBUG,
+                "%s disconnected", client.name)
+        client.writer.transport.abort()
+
+    def drop_lost(self, now):
+        """Drops the players whose broken connection did not come back."""
+        for c in list(self.clients):
+            if c.lost_since is not None and now - c.lost_since > RESUME_WAIT:
+                log.info("%s did not come back", c.name)
+                self.drop(c)
+
+    def screen_changed(self, vip, screen):
+        """A console reports the pregame screen it is on. The game takes no
+        one new while its host is on Starting Lineups."""
+        ip = f"{vip >> 24}.{(vip >> 16) & 255}.{(vip >> 8) & 255}.{vip & 255}"
+        for c in list(self.by_ip.get(ip, ())):
+            if c.screen == screen:
+                continue
+            c.screen, c.screen_since = screen, time.monotonic()
+            if c.game and c.game.players[0] is c:
+                self.update_listing(c.game)
+
+    def drop_left_behind(self, now):
+        """Takes players out of a game that went on to Starting Lineups
+        without them, or everyone would wait for them there."""
+        for game in list(self.open_games):
+            host = game.players[0]
+            if host.screen != STARTING_LINEUPS or now - host.screen_since < LEFT_BEHIND:
+                continue
+            for p in game.players[1:]:
+                stuck = (p.screen == SELECT_SIDES and now - p.screen_since >= LEFT_BEHIND
+                         or p.screen == 0 and p.version >= 4
+                         and now - p.joined_since >= NEVER_ARRIVED)
+                if stuck:
+                    log.info("game %d: %s was left behind", game.id, p.name)
+                    self.leave_game(p)
+
+    def match_over(self, game_id):
+        """The tunnel's relay match of game `game_id` ended."""
+        game = next((c.game for c in self.clients if c.game and c.game.id == game_id), None)
+        if game and game.held:
+            game.held = False
+            self.broadcast(game, b"+mgm")
 
     def tunnel_lost(self, vip):
         """The tunnel peer `vip` timed out, so its game is gone: drops its
@@ -352,7 +449,7 @@ class Lobby:
         for c in list(self.by_ip.get(ip, ())):
             if c.mac_ip == ip:
                 log.info("%s dropped: tunnel address timed out", c.name)
-                c.writer.transport.abort()
+                self.drop(c)
 
     def status(self):
         games = {id(c.game): c.game for c in self.clients if c.game}
@@ -374,7 +471,8 @@ class Lobby:
         self.reindex(client, None)
         # Health checks connect all the time; they never sign in.
         log.debug("connection %s from %s:%s", client.id, peer[0], peer[1])
-        buffer = b""
+        buffer = b""  # until the PROXY line is read
+        first = True
         header = self.trust_proxy
         try:
             self.admit(client)
@@ -399,6 +497,27 @@ class Lobby:
                             self.reindex(client, old)
                             log.debug("connection %s is from %s", client.id, client.peer_ip)
                             self.admit(client)
+                if first:
+                    if len(buffer) < 12:
+                        continue
+                    if buffer[:4] == b"rsum":
+                        length = struct.unpack(">I", buffer[8:12])[0]
+                        if not 12 <= length <= 256:
+                            raise ValueError(f"bad resume length {length}")
+                        if len(buffer) < length:
+                            continue
+                        fields = lobby_fields(buffer[12:length].split(b"\0")[0])
+                        buffer = buffer[length:]
+                        client = self.resume(client, fields)
+                        if not client:
+                            await writer.drain()
+                            writer.close()
+                            return
+                    first = False
+                if client.writer is not writer or client.gone:
+                    return  # taken over by a newer connection, or dropped
+                client.received += len(buffer)
+                buffer, client.buffer = client.buffer + buffer, b""
                 while len(buffer) >= 12:
                     length = struct.unpack(">I", buffer[8:12])[0]
                     if length < 12 or length > MAX_FRAME:
@@ -407,6 +526,9 @@ class Lobby:
                         break
                     cmd, body = buffer[:4], buffer[12:length].split(b"\0")[0]
                     buffer = buffer[length:]
+                    if cmd == b"clos":
+                        self.forget_session(client)
+                        return
                     request = lobby_fields(body)
                     client.learn(request)
                     log.debug("%s -> %s %s", client.name, cmd, request)
@@ -414,19 +536,66 @@ class Lobby:
                         client.send(reply)
                 if len(buffer) > MAX_FRAME:
                     raise ValueError("oversized frame")
+                client.buffer, buffer = buffer, b""
                 await writer.drain()
-        except (asyncio.TimeoutError, ConnectionError, ValueError) as e:
+        except (ConnectionError, TimeoutError) as e:
+            if client and client.writer is writer and not client.gone:
+                log.info("%s lost: %s", client.name, e or type(e).__name__)
+        except (asyncio.TimeoutError, ValueError) as e:
             log.info("%s dropped: %s", client.name, e or type(e).__name__)
+            self.forget_session(client)
         except Exception:
             log.exception("%s dropped: unexpected error", client.name)
+            self.forget_session(client)
         finally:
-            self.leave_game(client)
-            self.leave_room(client)
-            self.clients.discard(client)
-            self.reindex(client, client.ip)
-            log.log(logging.INFO if client.signed_in else logging.DEBUG,
-                    "%s disconnected", client.name)
+            if client and client.writer is writer and not client.gone:
+                if client.token and client.signed_in:
+                    client.lost_since = time.monotonic()
+                    log.info("%s lost its lobby connection; waiting for it", client.name)
+                else:
+                    self.drop(client)
             writer.close()
+
+    def forget_session(self, client):
+        """`client`'s connection is not coming back: it ends with this one."""
+        if client:
+            self.sessions.pop(client.token, None)
+            client.token = ""
+
+    def resume(self, client, request):
+        """A connection's "rsum" frame: `client` starts a session that can be
+        resumed, or takes over the one it names. Returns the session's client,
+        None if there is nothing to resume."""
+        token = request.get("TOKEN", "")
+        try:
+            received = int(request.get("RECV", "0"))
+        except ValueError:
+            received = -1
+        old = self.sessions.get(token)
+        if old is None and received == 0 and request.get("NEW") == "1" and len(token) >= 16:
+            client.token = token
+            self.sessions[token] = client
+            client.writer.write(lobby_frame(b"rsum", {"RECV": 0}))
+            return client
+        missed = old.resume(received) if old else None
+        writer, client.token = client.writer, ""
+        client.gone = True
+        self.clients.discard(client)
+        self.reindex(client, client.ip)
+        if missed is None:
+            if old:
+                self.drop(old)
+            writer.write(lobby_frame(b"rsum", {}, status=b"gone"))
+            return None
+        old.writer.transport.abort()
+        old.writer = writer
+        old.lost_since = None
+        at = old.ip
+        old.peer_ip, old.trusted = client.peer_ip, client.trusted
+        self.reindex(old, at)
+        writer.write(lobby_frame(b"rsum", {"RECV": old.received}) + missed)
+        log.info("%s is back (%d bytes to catch up)", old.name, len(missed))
+        return old
 
     def admit(self, client):
         """Caps connections per source address (once it is known)."""
@@ -501,13 +670,21 @@ class Lobby:
             if client in queue:
                 queue.remove(client)
 
-    def leave_game(self, client):
+    def leave_game(self, client, quit=True):
+        """Takes `client` out of its game. Unless it `quit`, a match it plays
+        in goes on: the relay does not need the lobby."""
         self.leave_queue(client)
         game, client.game = client.game, None
         client.guest_field = ""
         if not game:
             return
         host_left = game.players and game.players[0] is client
+        match = self.tunnel.matches.get(game.id) if self.tunnel else None
+        if match and quit:
+            # Its console usually told the relay already.
+            playing, slot = self.tunnel.match_of(client.vip)
+            if playing is match:
+                match.leave(slot)
         game.players.remove(client)
         log.info("game %d: %s left", game.id, client.name)
         client.send(self.who_frame(client))
@@ -515,7 +692,12 @@ class Lobby:
             self.update_presence(client)
         if host_left or not game.players:
             self.close(game)
-        if game.players:
+        if match and (match.live() >= 2 or not quit):
+            # The others play on: a game told now that its peer has left would
+            # end the match.
+            game.held = True
+        elif game.players:
+            game.held = False
             self.broadcast(game, b"+mgm")
 
     def close(self, game):
@@ -559,7 +741,7 @@ class Lobby:
                          and self.reachable(g.players[0], now)), None)
             if game:
                 game.players.append(client)
-                client.game = game
+                client.game, client.joined_since = game, now
                 log.info("quick match (%s): %s joins game %d (%d consoles: %s)", kind,
                          client.name, game.id, len(game.players),
                          ", ".join(p.name for p in game.players))
@@ -605,6 +787,8 @@ class Lobby:
             await asyncio.sleep(1)
             now = time.monotonic()
             self.drop_gone(now)
+            self.drop_lost(now)
+            self.drop_left_behind(now)
             if self.draining:
                 continue
             for (ranked, *_), queue in list(self.queues.items()):
@@ -618,6 +802,16 @@ class Lobby:
 
         def notify():
             if not game.players:
+                return
+            if game.players[0].screen == STARTING_LINEUPS and not game.started:
+                # The host went on before the newcomers were let in.
+                for p in joined:
+                    if p.game is game and p is not game.players[0]:
+                        log.info("game %d: too late for %s", game.id, p.name)
+                        if p.search.get("MODE") == "2":
+                            self.quick_match(p, p.search)
+                        else:
+                            self.leave_game(p)
                 return
             for p in joined:
                 if p.game is game:
@@ -679,7 +873,7 @@ class Lobby:
         while queue and game.open_to(queue[0]):
             searcher = queue.pop(0)
             game.players.append(searcher)
-            searcher.game = game
+            searcher.game, searcher.joined_since = game, time.monotonic()
             joined.append(searcher)
             log.info("quick match (team play): %s joins game %d", searcher.name, game.id)
         # The host's create screen waits for the game's membership (+mgm).
@@ -705,6 +899,7 @@ class Lobby:
 
     def listed_to(self, game, client):
         return (game in self.open_games and bool(game.players)
+                and game.players[0].screen != STARTING_LINEUPS
                 and same_build(game.players[0], client))
 
     def update_listing(self, game):
@@ -792,7 +987,7 @@ class Lobby:
         if "USERPARAMS" in request:
             client.userparams = sanitize(request["USERPARAMS"], 256)
         game.players.append(client)
-        client.game = game
+        client.game, client.joined_since = game, time.monotonic()
         game.players[0].invites.discard(client.persona.lower())
         log.info("custom match: %s joins game %d (%d consoles: %s)", client.name, game.id,
                  len(game.players), ", ".join(p.name for p in game.players))
@@ -1038,6 +1233,11 @@ class Lobby:
         if cmd == b"gget":
             return [lobby_frame(cmd, self.game_info(client.game) if client.game else {})]
         if cmd == b"auth":
+            # The same player after a restart: their old session is not coming back.
+            for c in list(self.clients):
+                if (c is not client and c.lost_since is not None and c.signed_in
+                        and c.peer_ip == client.peer_ip and c.persona.lower() == name.lower()):
+                    self.drop(c)
             client.persona = self.unique_persona(name, client)
             client.signed_in = True
             if client.persona != name:

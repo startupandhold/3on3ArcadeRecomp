@@ -89,6 +89,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/ppc/hook.h>
 
+int Nhl3on3GameConsoles();
 bool Nhl3on3RankedSearch();
 std::string Nhl3on3TakeInvite();
 std::string Nhl3on3InviteHost();
@@ -167,6 +168,7 @@ struct Lobby {
   Clock::time_point teammates_refreshed{};
   std::string logged;
   Screen screen = Screen::kNone;
+  Clock::time_point screen_tick{};  // its timer last ran
   // Per side "everyone ready", as last answered to 164 and as last shown.
   std::array<int, 2> side_ready{-1, -1};
   std::array<int, 2> shown_side_ready{-1, -1};
@@ -305,6 +307,7 @@ void ApplyEntries(Lobby& lobby, std::string_view data, void (*set)(Lobby&, uint3
 
 // Ready flags belong to one screen; a new screen starts with nobody ready.
 void EnterScreen(Lobby& lobby, Screen screen) {
+  lobby.screen_tick = Clock::now();
   if (lobby.screen == screen) {
     return;
   }
@@ -427,9 +430,15 @@ bool DuplicateNames(Lobby& lobby) {
   return false;
 }
 
+// Whether someone in the game has not reached this console's lobby yet. Going on
+// without them would leave them behind on Select Sides.
+bool PlayerJoining(const Lobby& lobby) {
+  return Nhl3on3GameConsoles() > int(lobby.count);
+}
+
 // Whether `side` has players and all of them are ready.
 bool SideReady(Lobby& lobby, uint32_t side) {
-  if (RosterMismatch(lobby)) {
+  if (RosterMismatch(lobby) || PlayerJoining(lobby)) {
     return false;
   }
   bool any = false;
@@ -465,6 +474,10 @@ std::string StatusText(Lobby& lobby) {
     add("DUPLICATE GAMERTAG");
   }
   if (roster.roster || roster.version) {
+    return warning;
+  }
+  if (PlayerJoining(lobby)) {
+    add("PLAYER JOINING");
     return warning;
   }
   if (!roster.waiting.empty()) {
@@ -910,6 +923,13 @@ bool PositionsReady(const PPCContext& ctx, uint8_t* base) {
     SendToPeers(ctx, base, message);
   }
   return ready;
+}
+
+uint8_t PregameScreen() {
+  // The timers run several times a second; a loading hitch may delay them.
+  constexpr auto kLeft = std::chrono::seconds(4);
+  std::lock_guard lock(g_lobby.mutex);
+  return Clock::now() - g_lobby.screen_tick < kLeft ? uint8_t(g_lobby.screen) : 0;
 }
 
 void ClearPositions() {

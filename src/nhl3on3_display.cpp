@@ -945,6 +945,15 @@ void ApplyHead(uint8_t* matrix, const nhl3on3::vr::HeadInRink& head, const Vec3&
   g_state.written_at = at;
 }
 
+// Where TurnView last moved the camera from, and how far along the rink.
+struct Turn {
+  Vec3 from{};
+  float shift = 0.0f;
+  std::chrono::steady_clock::time_point updated;
+};
+std::mutex g_turn_mutex;
+Turn g_turn;
+
 void TurnView(uint8_t* matrix) {
   const float attack = OnlineAttack();
   if (attack == 0.0f) {
@@ -965,7 +974,12 @@ void TurnView(uint8_t* matrix) {
     rows[i][0] = -rows[i][0];
     rows[i][2] = -rows[i][2];
   }
-  rows[3][2] += attack * -2.0f * kCameraReach;
+  const float shift = attack * -2.0f * kCameraReach;
+  {
+    std::lock_guard lock(g_turn_mutex);
+    g_turn = {rows[3], shift, std::chrono::steady_clock::now()};
+  }
+  rows[3][2] += shift;
   for (int i = 0; i < 4; ++i) {
     StoreRow(matrix, i, rows[i]);
   }
@@ -1033,6 +1047,23 @@ void RemapPadSticks(uint8_t* base, uint32_t state) {
     p[2] = uint8_t(ny >> 8);
     p[3] = uint8_t(ny);
   }
+}
+
+bool TurnedView(const float position[3], float& shift) {
+  // The culling jobs may be a frame or two behind the camera.
+  constexpr float kNear = 3.0f;
+  std::lock_guard lock(topdown::g_turn_mutex);
+  const topdown::Turn& turn = topdown::g_turn;
+  if (std::chrono::steady_clock::now() - turn.updated > std::chrono::milliseconds(200)) {
+    return false;
+  }
+  for (int i = 0; i < 3; ++i) {
+    if (!(std::fabs(position[i] - turn.from[i]) < kNear)) {
+      return false;
+    }
+  }
+  shift = turn.shift;
+  return true;
 }
 
 bool RoofClipPlane(float plane[4]) {

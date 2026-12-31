@@ -131,10 +131,10 @@ class Base(unittest.TestCase):
         self.lobby.reindex(c, None)
         return c
 
-    def team(self, n=3):
+    def team(self, n=3, version=2):
         """`n` registered players in one lobby game -> list of (addr, vip)."""
         players = [(("1.2.3.%d" % (i + 1), 5000 + i), None) for i in range(n)]
-        players = [(addr, self.register(addr)[0]) for addr, _ in players]
+        players = [(addr, self.register(addr, version)[0]) for addr, _ in players]
         self.clients = [self.client(t.format_ip(vip)) for _, vip in players]
         self.game = Game({}, self.clients, ranked=False)
         return players
@@ -186,9 +186,10 @@ class TunnelTests(Base):
         self.recv(keepalive(vip, 0, 2, token, 1, 0), c)
         self.assertEqual(self.tunnel.by_addr[c].vip, vip)
         self.assertEqual(self.tunnel.by_vip[vip].token, token)
-        # Not quiet any more: even the right token waits.
+        # The right token moves it at once (the player's network changed).
         self.recv(hello(1, vip, 0, 2, token), ("7.7.7.7", 4))
-        self.assertNotEqual(self.tunnel.by_addr[("7.7.7.7", 4)].vip, vip)
+        self.assertEqual(self.tunnel.by_addr[("7.7.7.7", 4)].vip, vip)
+        self.assertNotIn(c, self.tunnel.by_addr)
 
     def test_registration_rate_limit(self):
         for port in range(30):
@@ -263,6 +264,69 @@ class RelayTests(Base):
         self.assertEqual(self.tunnel.matches, {})
         self.assertEqual(self.tunnel.vip_match, {})
         self.assertEqual(self.tunnel.dead_slots, 1)  # the rest just ended
+
+    def test_away_slot_rejoins(self):
+        players = self.team(version=4)
+        n = t.FILL_FROM
+        for f in range(n):
+            for slot, (addr, _) in enumerate(players):
+                self.recv(relay(t.R_INPUTS, slot, 3, f, f, [(2, b"a")]), addr)
+        match = self.tunnel.matches[self.game.id]
+        self.assertEqual(match.frames_end, n)
+        # Slot 2 goes silent for 40 s; the others play on without waiting.
+        for i in range(400):
+            self.clock.now += 0.1
+            self.tunnel.tick(self.clock.now)
+            for slot in (0, 1):
+                self.recv(relay(t.R_INPUTS, slot, 3, n + i, n + i, [(2, b"b")]),
+                          players[slot][0])
+            if i > 12:
+                self.assertEqual(match.frames_end, n + i + 1)
+        self.assertTrue(match.slots[2].away)
+        self.assertFalse(match.slots[2].dead)
+        status = self.replies(players[0][0], t.K_RELAY)
+        status = [d[t.HEADER.size:] for d in status if d[t.HEADER.size + 4] == t.R_STATUS]
+        self.assertEqual(status[-1][t.RELAY_HEADER.size:], bytes([t.LIVE, t.LIVE, t.AWAY]))
+        # It comes back: every frame it missed is still there for it.
+        self.out.sent.clear()
+        self.recv(relay(t.R_INPUTS, 2, 3, n, n, []), players[2][0])
+        self.assertFalse(match.slots[2].away)
+        first, frames = parse_frames(next(
+            d for d in self.replies(players[2][0], t.K_RELAY) if parse_frames(d)))
+        self.assertEqual(first, n)
+        self.assertEqual(frames[0], [(2, b"b"), (2, b"b"), t.NO_INPUT])
+        # Away too long: out for good, and told so.
+        for _ in range(13):
+            self.clock.now += 5
+            for slot in (0, 1):
+                self.recv(relay(t.R_MESSAGES, slot, 3, 0, 1, []), players[slot][0])
+            self.tunnel.tick(self.clock.now)
+        self.assertTrue(match.slots[2].dead)
+        status = self.replies(players[2][0], t.K_RELAY)[-1][t.HEADER.size:]
+        self.assertEqual(status[t.RELAY_HEADER.size:], bytes([t.LIVE, t.LIVE, t.GONE]))
+
+    def test_leaving_player_does_not_end_the_match(self):
+        players = self.team(version=4)
+        for slot, (addr, _) in enumerate(players):
+            self.recv(relay(t.R_INPUTS, slot, 3, 0, 0, [(2, b"a")]), addr)
+        match = self.tunnel.matches[self.game.id]
+        for c in self.clients:
+            c.writer.data.clear()
+        # Its console tells the relay first, or only the lobby hears of it.
+        self.recv(relay(t.R_LEAVE, 0, 3, 0, 0, []), players[0][0])
+        self.assertTrue(match.slots[0].dead)
+        self.lobby.reply(b"glea", {}, self.clients[0])
+        told = b"".join(b"".join(c.writer.data) for c in self.clients[1:])
+        self.assertNotIn(b"+mgm", told)
+        for slot in (1, 2):
+            self.recv(relay(t.R_INPUTS, slot, 3, 1, 1, [(2, b"b")]), players[slot][0])
+        self.assertEqual(match.frames[-1], [t.GONE_INPUT, (2, b"b"), (2, b"b")])
+        # The match over, the others hear of it.
+        for slot in (1, 2):
+            self.recv(relay(t.R_LEAVE, slot, 3, 0, 0, []), players[slot][0])
+        self.tunnel.tick(self.clock.now)
+        self.assertEqual(self.tunnel.matches, {})
+        self.assertIn(b"+mgm", b"".join(self.clients[1].writer.data))
 
     def test_never_heard_slot_dies(self):
         players = self.team()
@@ -343,9 +407,7 @@ class RelayTests(Base):
         for slot, (addr, _) in enumerate(players):
             self.recv(relay(t.R_INPUTS, slot, 3, 0, 0, [(2, b"a")]), addr)
         for c in self.clients:  # every lobby connection drops
-            self.lobby.leave_game(c)
-            self.lobby.clients.discard(c)
-            self.lobby.reindex(c, c.ip)
+            self.lobby.drop(c)
         self.assertIsNone(self.lobby.game_of_ip(t.format_ip(players[0][1])))
         for slot, (addr, _) in enumerate(players):
             self.recv(relay(t.R_INPUTS, slot, 3, 1, 1, [(2, b"b")]), addr)
@@ -449,6 +511,83 @@ class LobbyTests(Base):
         self.assertNotIn(b"ADDR=1.2.3.4", asyncio.run(run(False)))
         self.assertEqual(self.lobby.clients, set())
         self.assertEqual(self.lobby.by_ip, {})
+
+    def test_lobby_connection_resumes(self):
+        import asyncio
+
+        class StreamWriter(FakeWriter):
+            def get_extra_info(self, name):
+                return ("1.2.3.4", 4000) if name == "peername" else None
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                self.transport.aborted = True
+
+        token = "0123456789abcdef"
+        rsum = lambda n, **k: lobby_mod.lobby_frame(  # noqa: E731
+            b"rsum", {"TOKEN": token, "RECV": n, **k})
+        auth = lobby_mod.lobby_frame(b"auth", {"GTAG": "Abe"})
+        chat = lobby_mod.lobby_frame(b"uatr", {"X": "1"})
+
+        async def connect(*chunks):
+            reader, writer = asyncio.StreamReader(), StreamWriter()
+            for chunk in chunks:
+                reader.feed_data(chunk)
+            reader.feed_eof()
+            await self.lobby.handle(reader, writer)
+            return b"".join(writer.data)
+
+        async def run():
+            # Broken off in the middle of a frame.
+            out = await connect(rsum(0, NEW=1), auth + chat[:7])
+            head = lobby_mod.lobby_frame(b"rsum", {"RECV": 0})
+            self.assertTrue(out.startswith(head))
+            stream = out[len(head):]
+            self.assertEqual(len(self.lobby.clients), 1)
+            abe = next(iter(self.lobby.clients))
+            self.assertIsNotNone(abe.lost_since)
+            self.lobby.notice(abe, "HELLO")  # while it is away
+            # It had 10 bytes of the stream; both directions go on from there.
+            out = await connect(rsum(10), chat[7:])
+            head = lobby_mod.lobby_frame(b"rsum", {"RECV": len(auth) + 7})
+            self.assertTrue(out.startswith(head))
+            again = out[len(head):]
+            self.assertTrue(again.startswith(stream[10:]))
+            self.assertIn(b"HELLO", again)
+            self.assertIn(b"uatr", again)
+            self.assertEqual(self.lobby.clients, {abe})
+            # Too late: the session is over.
+            self.clock.now += lobby_mod.RESUME_WAIT + 1
+            self.lobby.drop_lost(self.clock.now)
+            self.assertEqual(self.lobby.clients, set())
+            self.assertIn(b"rsumgone", await connect(rsum(10)))
+            # Closed by the game: nothing to wait for.
+            await connect(rsum(0, NEW=1), auth, lobby_mod.lobby_frame(b"clos", {}))
+            self.assertEqual(self.lobby.clients, set())
+            self.assertEqual(self.lobby.sessions, {})
+            self.assertEqual(self.lobby.by_ip, {})
+
+        asyncio.run(run())
+
+    def test_no_one_joins_past_select_sides(self):
+        a, b, c = (self.client("10.66.0.%d" % i) for i in (1, 2, 3))
+        vip = lambda p: p.vip  # noqa: E731
+        game = Game({}, [a, b], ranked=False)
+        self.lobby.open_games.append(game)
+        self.lobby.screen_changed(vip(a), lobby_mod.SELECT_SIDES)
+        self.assertTrue(game.joinable(c))
+        self.lobby.screen_changed(vip(a), lobby_mod.STARTING_LINEUPS)
+        self.assertFalse(game.joinable(c))
+        self.lobby.screen_changed(vip(a), lobby_mod.SELECT_SIDES)  # it went back
+        self.assertTrue(game.joinable(c))
+        # One who slipped in just before is taken out again.
+        self.lobby.screen_changed(vip(b), lobby_mod.SELECT_SIDES)
+        self.lobby.screen_changed(vip(a), lobby_mod.STARTING_LINEUPS)
+        self.clock.now += lobby_mod.LEFT_BEHIND + 1
+        self.lobby.drop_left_behind(self.clock.now)
+        self.assertEqual(game.players, [a])
 
     def test_who_reports_the_real_room(self):
         # A game told it is in a room shows it without entering, so nobody

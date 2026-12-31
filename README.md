@@ -31,8 +31,8 @@ in that folder. Each archive unpacks to a single folder:
 ```text
 NHL3on3-<version>-windows_64_portable/     NHL3on3-<version>-linux_64/
 ├── nhl3on3.exe                            ├── nhl3on3
-├── NHL3on3 Launcher.bat                   ├── nhl3on3-launcher
-├── nhl3on3_launcher.ps1                   ├── librex*.so, libSDL3.so*
+├── NHL3on3 Launcher.exe                   ├── nhl3on3-launcher
+├── nhl3on3_launcher.ps1 (starts it)       ├── librex*.so, libSDL3.so*
 ├── rex*.dll, SDL3.dll                     ├── recomplauncher.json
 ├── openxr_loader.dll                      ├── README.txt
 ├── recomplauncher.json                    ├── LICENSE.txt
@@ -69,7 +69,7 @@ first time you save settings or play.
 2. **Copy your game package** into the `game` folder; see
    [Getting the game files](#getting-the-game-files). It's unpacked
    automatically the first time you play.
-3. **Start the launcher**: `NHL3on3 Launcher.bat` on Windows, `nhl3on3-launcher`
+3. **Start the launcher**: `NHL3on3 Launcher.exe` on Windows, `nhl3on3-launcher`
    on Linux. Choose your settings and press **Play**. If a newer GitHub
    release is out, the launcher offers to update the folder.
 
@@ -115,7 +115,7 @@ that differ from the defaults and keeps any other lines you add by hand.
 
 | Tab | Settings |
 | --- | --- |
-| Display | Fullscreen, window size, monitor, aspect ratio (16:9, 16:10, 21:9, 32:9, auto or custom), frame rate cap (60 to 240 or unlocked), VSync |
+| Display | Fullscreen, window size, monitor, aspect ratio (16:9, 16:10, 4:3, 21:9, 2.4:1, 32:9, portrait or your display's), frame rate cap (60 to 360, your display's or unlocked), VSync |
 | Graphics | Internal resolution (720p, 1440p, 2160p), anisotropic filtering, native 2x MSAA, use legacy renderer, graphics API (Auto, Direct3D 12, Vulkan) |
 | Game | Skip intro movie, mute audio, controller backend (Windows), keyboard as controller |
 | Online | Online play, gamertag, server, connect through server, advertised IP |
@@ -217,7 +217,7 @@ Output goes to `out/build/<preset>/`. When run from there, the game finds
 | --- | --- |
 | `src/` | Game-specific code: display, UI patches, online play, team lobby |
 | `generated/` | ReXGlue build glue (`generated/default/` is produced by codegen and not committed) |
-| `launcher/` | Settings launchers: PowerShell (Windows), SDL3 + Dear ImGui (Linux) |
+| `launcher/` | Settings launcher and username window (SDL3 + Dear ImGui, Windows and Linux) |
 | `server/` | Matchmaking and relay server (Python), deployable to Fly.io |
 | `tools/` | Reverse engineering and packaging helpers (STFS extraction, UI archive tools) |
 | `release/` | Readmes and placeholders copied into the release archives |
@@ -233,7 +233,7 @@ third-party components below, which keep their own licenses.
 - Recompiled with [ReXGlue](https://github.com/rexglue/rexglue-sdk).
 - Easy Setup and Big Picture launching through
   [RecompLauncher](https://recomplauncher.com/).
-- The Linux launcher uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT,
+- The launcher uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT,
   `launcher/thirdparty/imgui/LICENSE.txt`) and [SDL3](https://libsdl.org) (zlib).
 
 This is an unofficial fan project. It is not affiliated with or endorsed by

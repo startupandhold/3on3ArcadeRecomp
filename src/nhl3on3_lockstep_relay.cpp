@@ -85,6 +85,12 @@ constexpr uint8_t kInputs = 1;
 constexpr uint8_t kFrames = 2;
 constexpr uint8_t kMessages = 3;
 constexpr uint8_t kHash = 4;
+constexpr uint8_t kStatus = 5;  // from the server: each slot's kLive, kAway or kGone
+constexpr uint8_t kLeave = 6;   // to the server: this console left the match
+constexpr uint8_t kLive = 0, kAway = 1, kGone = 2;
+constexpr uint32_t kStatusVersion = 4;  // servers from this version on send kStatus
+// How long the server keeps an unreachable console's place.
+constexpr auto kRejoinWait = std::chrono::seconds(60);
 constexpr uint32_t kMaxMessage = 1200;
 constexpr size_t kHeaderSize = 8;
 constexpr size_t kMaxPacket = 1400;
@@ -219,6 +225,7 @@ struct Relay {
   uint32_t host_ip = 0;
   Clock::time_point host_heard{};
   bool host_lost = false;
+  std::vector<uint8_t> states;  // each slot's, from the server
   bool logged_peers = false, logged_no_peers = false;
   uint32_t foreign_logged = 0;  // host: packets logged from a slot's other addresses
 
@@ -1083,6 +1090,29 @@ int ReceiveOne(uint8_t* buffer, size_t capacity, sockaddr_in& from, Clock::time_
   }
 }
 
+// Client: the server says who is still in the match.
+void HandleStatus(Reader& rd) {
+  Relay& r = g_relay;
+  std::vector<uint8_t> states(r.count);
+  for (uint8_t& state : states) {
+    state = rd.U8();
+  }
+  if (!rd.ok()) {
+    ++r.dropped;
+    return;
+  }
+  HeardHost(Clock::now());
+  for (uint32_t s = 0; s < r.count; ++s) {
+    if (const uint8_t before = s < r.states.size() ? r.states[s] : kLive; states[s] != before) {
+      REXLOG_INFO("[relay] {} {}", s == r.slot ? "this console" : std::format("slot {}", s),
+                  states[s] == kGone   ? "is out of the match"
+                  : states[s] == kAway ? "is not answering; the server keeps its place"
+                                       : "is back");
+    }
+  }
+  r.states = std::move(states);
+}
+
 void Receive() {
   Relay& r = g_relay;
   // Only used under g_mutex; too big for the guest thread's stack.
@@ -1112,6 +1142,8 @@ void Receive() {
       HandleFrames(rd, count, from, arrived);
     } else if (kind == kMessages && (r.host || slot == 0)) {
       HandleMessages(rd, slot, from, arrived);
+    } else if (r.tunnel && kind == kStatus) {
+      HandleStatus(rd);
     } else if (r.host && kind == kHash) {
       HandleHash(rd, slot, from, arrived);
     }
@@ -1238,6 +1270,15 @@ bool Enabled() {
 
 }  // namespace
 
+// Drops what is left in the tunnel of the match before: both may be numbered 1.
+// Packets of the new match that came early are sent again.
+static void DropOldPackets() {
+  std::vector<uint8_t> packet;
+  Clock::time_point arrived;
+  while (Nhl3on3TunnelReceiveRelay(packet, arrived)) {
+  }
+}
+
 void OnMultiSetup(uint32_t dist, uint32_t slot, uint32_t count) {
   if (!Enabled() || count < 3 || count > kMaxSlots || slot >= count) {
     return;
@@ -1258,6 +1299,7 @@ void OnMultiSetup(uint32_t dist, uint32_t slot, uint32_t count) {
   r.clients.resize(count);
   r.started = r.host_heard = Clock::now();
   if (Nhl3on3TunnelActive()) {
+    DropOldPackets();
     r.tunnel = true;
     r.epoch = Nhl3on3TunnelServerVersion() >= 3 ? ++g_epoch : 0;
     REXLOG_INFO("[relay] dist {:08X}: slot {} of {}, hosted by the server", dist, slot, count);
@@ -1296,6 +1338,7 @@ void OnPairSetup(uint32_t dist, uint32_t slot) {
   r.dist = dist;
   r.slot = slot;
   r.count = 2;
+  DropOldPackets();
   r.pair = r.tunnel = true;
   r.epoch = ++g_epoch;
   r.clients.resize(2);
@@ -1327,6 +1370,14 @@ void OnDistDestroyed(uint32_t dist) {
               r.host_messages.out.size());
   REXLOG_INFO("[relay] dist {:08X}: resends {}, dropped packets {}, stalled {:.0f} ms", dist,
               r.resends, r.dropped, r.stalled_ms);
+  if (r.tunnel && Nhl3on3TunnelServerVersion() >= kStatusVersion) {
+    std::vector<uint8_t> packet;
+    Writer w(packet);
+    Header(w, kLeave);
+    for (int i = 0; i < 3; ++i) {
+      SendTo({}, packet);
+    }
+  }
   if (r.socket != kNoSocket) {
     CloseSocket(r.socket);
   }
@@ -1334,6 +1385,33 @@ void OnDistDestroyed(uint32_t dist) {
   g_timing = Timing{};
   // The next match learns its host from its own game link.
   Nhl3on3ClearGamePeers();
+}
+
+bool TunnelMatch() {
+  std::lock_guard lock(g_mutex);
+  return g_relay.dist && g_relay.tunnel;
+}
+
+bool KeepsMatch() {
+  std::lock_guard lock(g_mutex);
+  const Relay& r = g_relay;
+  if (!r.dist || !r.tunnel || Nhl3on3TunnelServerVersion() < kStatusVersion ||
+      Clock::now() - r.host_heard >= kRejoinWait) {
+    return false;
+  }
+  if (r.states.empty()) {
+    return true;
+  }
+  uint32_t others = 0;
+  for (uint32_t s = 0; s < r.states.size(); ++s) {
+    others += s != r.slot && r.states[s] != kGone;
+  }
+  return others && r.states[r.slot] != kGone;
+}
+
+int GoneConsoles() {
+  std::lock_guard lock(g_mutex);
+  return int(std::count(g_relay.states.begin(), g_relay.states.end(), kGone));
 }
 
 bool Carries(uint32_t dist) {

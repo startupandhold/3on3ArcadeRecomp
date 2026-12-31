@@ -36,6 +36,8 @@ namespace relay = nhl3on3::lockstep_relay;
 
 bool Nhl3on3RankedSearch();
 int Nhl3on3GameConsoles();
+bool Nhl3on3TunnelActive();
+uint32_t Nhl3on3TunnelServerVersion();
 
 extern "C" {
 REX_FUNC(__imp__sub_827582E8);
@@ -127,9 +129,10 @@ REX_HOOK_RAW(sub_82519D08) {
   }
   const uint32_t mode = ctx.r5.u32;
   nhl3on3::ApplyMatchSettings(ctx, base);
-  REXLOG_INFO("[settings] match starts with period length {}, items {}",
+  REXLOG_INFO("[settings] match starts with period length {}, items {}, score to win {}",
               nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPeriodLengthSetting, -1),
-              nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPowerUpsSetting, -1));
+              nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPowerUpsSetting, -1),
+              nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kScoreToWinSetting, -1));
   const uint32_t existing = slot ? Load32(base, slot) : 0;
   __imp__sub_82519D08(ctx, base);
   if (!existing && mode != 3 && consoles == 2) {
@@ -432,6 +435,19 @@ REX_HOOK_RAW(sub_8251CDF0) {
                   consoles - 1, consoles);
     }
     ctx.r4.s64 = uint32_t(consoles - 1);
+  }
+  if (Nhl3on3TunnelActive() && Nhl3on3TunnelServerVersion() >= 4) {
+    // Wait for slow machines: the server says when one is really gone, and
+    // those no longer count.
+    constexpr uint32_t kSlowestLoad = 90000;
+    ctx.r5.u64 = std::max(ctx.r5.u32, kSlowestLoad);
+    if (const int gone = relay::GoneConsoles(); gone && ctx.r4.s32 > 0) {
+      const int32_t ready = int32_t(Load32(base, ctx.r3.u32 + 8));
+      ctx.r4.s64 = std::max(ctx.r4.s32 - gone, 1);
+      if (ready > ctx.r4.s32) {
+        ctx.r4.s64 = ready;  // one that was ready has left since
+      }
+    }
   }
   if (NHL3_CFG(dist_trace) <= 0) {
     __imp__sub_8251CDF0(ctx, base);
@@ -885,7 +901,6 @@ DIST_CALL(sub_82517FF8)  // arms the input poll
 DIST_CALL(sub_82517CE8)  // per-frame "may send input" poll
 DIST_CALL(sub_82517548)
 DIST_CALL(sub_82514EF0)  // module: ready to send input
-DIST_CALL(sub_825122D0)  // module: link still connected
 
 // Online flow update while the game mode state is non-zero; with a non-zero
 // player index (+52 -> +168) and +12 clear it posts flow substate 11.

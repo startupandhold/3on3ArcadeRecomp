@@ -33,14 +33,22 @@ There is nothing to configure:
   and Online Team Play quick match searches join it too, unless it was
   created as a private session. After that it plays like any team play game:
   everyone lands on Select Sides and the host starts the match. A ranked
-  session takes one opponent. The host chooses the period length and whether
-  there are items; everyone who joins plays with those.
+  session takes one opponent. The host chooses the period length, whether
+  there are items, and how the match is won (first to 5 goals, first to 10, or
+  3 periods and overtime); everyone who joins plays with those, and needs the
+  same version of the game as the host.
 - **Invitations**: in the Online Lobby, pick a player and **Invite to Game**.
   When you create the session they are asked whether to join, and YES takes
   them straight to Select Sides. If they are not in the lobby room, they are
   asked when they enter it.
 - A player whose connection dies before the match starts is dropped after
   about 15 seconds, and the others can search again.
+- A game takes players until its host moves on to Starting Lineups. A quick
+  match player who was a moment too late goes back to searching, and the host
+  can't move on while someone is still arriving.
+- A player who loses the connection during a match has 60 seconds to come
+  back: the others play on, and the player catches up. Someone who quits is
+  taken out at once. The match goes on as long as both teams have a player.
 
 ## Hosting on Fly.io
 
@@ -172,12 +180,13 @@ on Fly.io it is found automatically from `<app>.fly.dev`.
   reported ping, and state hashes. Quick match only pairs games with the same
   roster pack and protocol version, and holds back two players whose pings
   add up to more than 250 ms until one has searched for 20 s.
-- Disconnects in team play: a console that sends nothing for 8 s (or never
-  sends in the first 30 s) is dropped from the relay match. The others keep
-  playing with its players getting no input, and the log says
-  `match X: slot N (address) dropped after Ns`. A match no longer depends on
-  the lobby once it runs, so a dropped lobby connection doesn't end it. A
-  state hash mismatch between consoles is logged once per match (`desync at
+- Disconnects in a match: a console that sends nothing for 1 s is away. The
+  others keep playing without its input, and it catches up when it is back
+  (`slot N is not answering`, `is back after Ns`). After 60 s, or when it
+  leaves, it is dropped (`dropped after Ns`, `dropped (it left)`). With a game
+  older than protocol version 4 in the match, that is 8 s and there is no way
+  back. A lobby connection that breaks is resumed within 60 s, and a match
+  doesn't depend on it. A state hash mismatch between consoles is logged once per match (`desync at
   frame N`).
 - A lobby connection whose tunnel address times out (120 s of silence) is
   closed. A game may only claim a tunnel address registered from the same

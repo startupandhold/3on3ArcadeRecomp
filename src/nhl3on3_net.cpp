@@ -58,12 +58,15 @@
 #include <rex/ppc/hook.h>
 
 #include "nhl3on3_guest.h"
+#include "nhl3on3_lobby_link.h"
 #include "nhl3on3_lockstep_relay.h"
 #include "nhl3on3_roster.h"
 #include "nhl3on3_settings.h"
 #include "nhl3on3_team_lobby.h"
 #include "runtime_export.h"
 #include "nhl3on3_config.h"
+
+uint32_t Nhl3on3TunnelServerVersion();
 
 namespace {
 
@@ -78,6 +81,7 @@ constexpr uint32_t kConnectStatusConnected = 2;
 // XNET_XNQOSINFO_COMPLETE | _TARGET_CONTACTED
 constexpr uint8_t kQosInfoContacted = 0x01 | 0x02;
 constexpr uint16_t kVdpPort = 1000;
+constexpr uint32_t kLoopbackAddress = 0x7F000001;
 
 uint32_t LoadBE32(const uint8_t* p) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
@@ -228,7 +232,7 @@ constexpr TunnelSocket kNoTunnelSocket = -1;
 constexpr uint16_t kTunnelPort = 3670;
 constexpr uint32_t kTunnelMagic = 0x3154484E;  // "NHT1"
 constexpr uint8_t kTunnelHello = 1, kTunnelWelcome = 2, kTunnelKeepalive = 3, kTunnelData = 4,
-                  kTunnelRelay = 5, kTunnelKeepaliveAck = 6;
+                  kTunnelRelay = 5, kTunnelKeepaliveAck = 6, kTunnelScreen = 7;
 constexpr uint32_t kTunnelNet = 0x0A420000, kTunnelMask = 0xFFFF0000;
 constexpr size_t kTunnelHeader = 8;
 constexpr size_t kTunnelQueueLimit = 256;
@@ -238,6 +242,15 @@ constexpr auto kTunnelKeepaliveInterval = std::chrono::seconds(5);
 // counts as lost and is asked for the address again.
 constexpr uint32_t kTunnelMissedAcks = 3;
 constexpr auto kTunnelErrorBackoff = std::chrono::milliseconds(50);
+// The server sends several packets a second during a match and answers every
+// keepalive. Once it is quiet for kTunnelQuiet in a match, it is asked every
+// second; after kTunnelReopen (kTunnelReopenIdle outside a match) without a
+// word, a new socket is opened: the old one stays tied to the network address
+// it had, which a change of network takes away.
+constexpr auto kTunnelQuiet = std::chrono::milliseconds(1500);
+constexpr auto kTunnelReopen = std::chrono::seconds(4);
+constexpr auto kTunnelReopenIdle = std::chrono::seconds(13);
+constexpr auto kTunnelScreenEvery = std::chrono::seconds(1);
 
 struct TunnelDatagram {
   uint32_t ip = 0;
@@ -246,7 +259,8 @@ struct TunnelDatagram {
 };
 
 struct Tunnel {
-  TunnelSocket socket = kNoTunnelSocket;
+  std::atomic<TunnelSocket> socket{kNoTunnelSocket};
+  TunnelSocket retired = kNoTunnelSocket;  // the one before; may still be in use
   sockaddr_in server{};
   std::atomic<uint32_t> vip{0};
   std::mutex mutex;
@@ -265,6 +279,7 @@ struct Tunnel {
   bool awaiting_ack = false;
   bool acked_any = false;    // the server acks keepalives (v2)
   uint32_t missed = 0;       // keepalives in a row without an ack
+  std::chrono::steady_clock::time_point heard{}, reopened{};
   double srtt_ms = 0;
   // Smoothed and lowest round trip to the server in ms; 0 = unknown.
   std::atomic<uint32_t> rtt_ms{0};
@@ -336,9 +351,10 @@ int TunnelSend(const std::vector<uint8_t>& packet) {
 int TunnelReadable(int timeout_ms) {
   fd_set set;
   FD_ZERO(&set);
-  FD_SET(g_tunnel.socket, &set);
+  const TunnelSocket socket = g_tunnel.socket;
+  FD_SET(socket, &set);
   timeval timeout{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-  return ::select(int(g_tunnel.socket) + 1, &set, nullptr, nullptr, &timeout);
+  return ::select(int(socket) + 1, &set, nullptr, nullptr, &timeout);
 }
 
 void TunnelSendHello(uint32_t nonce, uint32_t wanted) {
@@ -402,6 +418,13 @@ bool TunnelReceiveOne() {
   if (n < int(kTunnelHeader) || GetLE32(buffer) != kTunnelMagic) {
     return true;
   }
+  const auto now = std::chrono::steady_clock::now();
+  if (now - g_tunnel.heard >= kTunnelReopen && g_tunnel.reopened > g_tunnel.heard) {
+    REXLOG_INFO("[net] tunnel: the server answers again after {:.1f} s",
+                std::chrono::duration<double>(now - g_tunnel.heard).count());
+    nhl3on3::lobby_link::Reconnect();
+  }
+  g_tunnel.heard = now;
   const uint8_t kind = buffer[4];
   const uint8_t* body = buffer + kTunnelHeader;
   const size_t size = size_t(n) - kTunnelHeader;
@@ -471,57 +494,104 @@ void TunnelSendKeepalive() {
   TunnelSend(packet);
 }
 
+void CloseTunnel(TunnelSocket socket) {
+  if (socket == kNoTunnelSocket) {
+    return;
+  }
+#ifdef _WIN32
+  closesocket(socket);
+#else
+  close(socket);
+#endif
+}
+
+// A UDP socket that only talks to the server at g_tunnel.server.
+TunnelSocket OpenTunnelSocket() {
+  const TunnelSocket socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (socket == kNoTunnelSocket) {
+    return socket;
+  }
+#ifdef _WIN32
+  constexpr DWORD kSioUdpConnReset = _WSAIOW(IOC_VENDOR, 12);
+  BOOL report = FALSE;
+  DWORD returned = 0;
+  WSAIoctl(socket, kSioUdpConnReset, &report, sizeof(report), nullptr, 0, &returned, nullptr,
+           nullptr);
+#endif
+  if (::connect(socket, reinterpret_cast<const sockaddr*>(&g_tunnel.server),
+                sizeof(g_tunnel.server)) != 0) {
+    CloseTunnel(socket);
+    return kNoTunnelSocket;
+  }
+  return socket;
+}
+
+// Replaces a socket the server no longer answers on. The next keepalive moves
+// this game's address to the new one: the token proves it is the same game.
+void ReopenTunnel(std::chrono::steady_clock::time_point now) {
+  Tunnel& t = g_tunnel;
+  t.reopened = now;
+  const TunnelSocket socket = OpenTunnelSocket();
+  if (socket == kNoTunnelSocket) {
+    return;  // no network at all; tried again later
+  }
+  REXLOG_WARN("[net] tunnel: nothing from the server for {:.1f} s; trying a new socket",
+              std::chrono::duration<double>(now - t.heard).count());
+  CloseTunnel(std::exchange(t.retired, t.socket.exchange(socket)));
+}
+
+void TunnelSendScreen(uint8_t screen) {
+  auto packet = TunnelPacket(kTunnelScreen, 1);
+  packet.push_back(screen);
+  TunnelSend(packet);
+}
+
 void TunnelLoop() {
+  Tunnel& t = g_tunnel;
   auto next_keepalive = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point screen_sent{};
+  uint8_t screen = 0;
+  t.heard = next_keepalive;
   for (;;) {
     const auto now = std::chrono::steady_clock::now();
+    const bool match = nhl3on3::lockstep_relay::TunnelMatch();
+    const auto quiet = now - t.heard;
+    if (match && quiet >= kTunnelQuiet) {
+      next_keepalive = std::min(next_keepalive, t.seq_sent + std::chrono::seconds(1));
+    }
+    if (t.acked_any && quiet >= (match ? kTunnelReopen : kTunnelReopenIdle) &&
+        now - t.reopened >= kTunnelReopen) {
+      ReopenTunnel(now);
+      next_keepalive = now;
+    }
     if (now >= next_keepalive) {
       TunnelSendKeepalive();
       next_keepalive = now + kTunnelKeepaliveInterval;
     }
+    const uint8_t showing = nhl3on3::team_lobby::PregameScreen();
+    if (showing != screen || (showing && now - screen_sent >= kTunnelScreenEvery)) {
+      screen = showing;
+      screen_sent = now;
+      TunnelSendScreen(screen);
+    }
     // A failing socket would otherwise spin this thread.
-    const int readable = TunnelReadable(250);
+    const int readable = TunnelReadable(100);
     if (readable < 0 || (readable > 0 && !TunnelReceiveOne())) {
       std::this_thread::sleep_for(kTunnelErrorBackoff);
     }
   }
 }
 
-void CloseTunnelSocket() {
-#ifdef _WIN32
-  closesocket(g_tunnel.socket);
-#else
-  close(g_tunnel.socket);
-#endif
-  g_tunnel.socket = kNoTunnelSocket;
-}
-
 // Asks the server for a virtual address; 0 if it does not answer.
 uint32_t TunnelRegister(uint32_t server_ip) {
   Tunnel& t = g_tunnel;
-  t.socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (t.socket == kNoTunnelSocket) {
-    REXLOG_ERROR("[net] tunnel: could not create a UDP socket");
-    return 0;
-  }
-  sockaddr_in local{};
-  local.sin_family = AF_INET;
-  ::bind(t.socket, reinterpret_cast<sockaddr*>(&local), sizeof(local));
-#ifdef _WIN32
-  constexpr DWORD kSioUdpConnReset = _WSAIOW(IOC_VENDOR, 12);
-  BOOL report = FALSE;
-  DWORD returned = 0;
-  WSAIoctl(t.socket, kSioUdpConnReset, &report, sizeof(report), nullptr, 0, &returned, nullptr,
-           nullptr);
-#endif
   t.server.sin_family = AF_INET;
   t.server.sin_port = htons(kTunnelPort);
   t.server.sin_addr.s_addr = htonl(server_ip);
-  // Only the server's datagrams are received from here on.
-  if (::connect(t.socket, reinterpret_cast<const sockaddr*>(&t.server), sizeof(t.server)) != 0) {
-    REXLOG_ERROR("[net] tunnel: could not connect a UDP socket to {}:{}", FormatIp(server_ip),
+  t.socket = OpenTunnelSocket();
+  if (t.socket == kNoTunnelSocket) {
+    REXLOG_ERROR("[net] tunnel: could not open a UDP socket to {}:{}", FormatIp(server_ip),
                  kTunnelPort);
-    CloseTunnelSocket();
     return 0;
   }
   const uint32_t nonce = uint32_t(std::random_device{}());
@@ -541,7 +611,7 @@ uint32_t TunnelRegister(uint32_t server_ip) {
       }
     }
   }
-  CloseTunnelSocket();
+  CloseTunnel(t.socket.exchange(kNoTunnelSocket));
   return 0;
 }
 
@@ -1096,6 +1166,23 @@ REX_HOOK_RAW(__imp__NetDll_connect) {
   if (Online() && ctx.r5.u32) {
     LogSockaddr("connect", ctx.r4.u32, base + ctx.r5.u32);
   }
+  // The lobby server is reached through a local port that survives network
+  // trouble, if the server knows how.
+  uint8_t* sa = ctx.r5.u32 ? base + ctx.r5.u32 : nullptr;
+  if (Online() && sa && !IsDatagram(ctx.r4.u32) && (State(), TunnelActive()) &&
+      Nhl3on3TunnelServerVersion() >= 4) {
+    const uint32_t ip = LoadBE32(sa + 4);
+    const uint16_t port = uint16_t((sa[2] << 8) | sa[3]);
+    const bool lobby = port == 10901 || port == 30380 || port == 42127;
+    if (const uint16_t local = lobby ? nhl3on3::lobby_link::LocalPort(ip, port) : 0) {
+      StoreBE16(sa + 2, local);
+      StoreBE32(sa + 4, kLoopbackAddress);
+      original(ctx, base);
+      StoreBE16(sa + 2, port);
+      StoreBE32(sa + 4, ip);
+      return;
+    }
+  }
   original(ctx, base);
 }
 
@@ -1258,7 +1345,7 @@ std::string LobbySummary(std::string_view body) {
 // list holds the session values the screen set, in hexadecimal by index
 // (custom_CreateCriteria, tools/ui_mod.py). Quick matches leave them empty.
 std::map<uint32_t, int32_t> SessionSettings(std::string_view params) {
-  constexpr size_t kItemsIndex = 2, kPeriodIndex = 3;
+  constexpr size_t kScoreIndex = 1, kItemsIndex = 2, kPeriodIndex = 3;
   std::map<uint32_t, int32_t> out;
   params = params.substr(0, params.find('\n'));
   const size_t at = params.find("GS%3d");
@@ -1284,6 +1371,9 @@ std::map<uint32_t, int32_t> SessionSettings(std::string_view params) {
   if (values[kPeriodIndex] >= 4 && values[kPeriodIndex] <= 20) {
     out[nhl3on3::kPeriodLengthSetting] = values[kPeriodIndex];
     out[nhl3on3::kPowerUpsSetting] = values[kItemsIndex] > 0;
+    // Zero, so an empty field, is the screen's "3 PERIODS + OT".
+    const int32_t score = values[kScoreIndex];
+    out[nhl3on3::kScoreToWinSetting] = score > 0 ? score : nhl3on3::kNoScoreToWin;
   }
   return out;
 }

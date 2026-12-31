@@ -1,4 +1,4 @@
-# Online protocol changes since v1 (v2, v3)
+# Online protocol changes since v1 (v2 to v4)
 
 Every addition is an optional trailing field, so v1 clients and servers keep
 working against v2 peers. All values are little-endian.
@@ -11,8 +11,9 @@ working against v2 peers. All values are little-endian.
 | 2 kWelcome | s->c | u32 nonce, u32 vip, **u32 token, u32 server version** |
 | 3 kKeepalive | c->s | u32 vip, u32 roster, **u32 version, u32 token, u32 seq, u32 rtt_ms** |
 | 6 kKeepaliveAck (new) | s->c | u32 seq, u32 vip |
+| 7 kScreen (v4) | c->s | u8 pregame screen: 0 none, 1 Select Sides, 2 Starting Lineups |
 
-- `version` is `kNetProtocolVersion` = 3 (bump whenever gameplay
+- `version` is `kNetProtocolVersion` = 4 (bump whenever gameplay
   determinism or the wire format changes). 0 or missing = v1.
 - `token`: random u32 the server picks when it first binds a vip and returns
   in kWelcome. The client sends it back in later Hellos and keepalives (0 if
@@ -64,7 +65,37 @@ working against v2 peers. All values are little-endian.
   console puts the slot's last input there. Only when all consoles speak
   version 3.
 
+### Version 4
+
+Used only while every console still in the match speaks version 4.
+
+- **Away slots**: a slot silent for 1 s no longer holds frames back. Its place
+  and every frame since are kept for 60 s, so it can catch up.
+- Kind 5 kStatus (server -> client): one u8 per slot, 0 live, 1 away, 2 gone.
+  Sent when it changes and every second. While someone else is not gone, the
+  client ignores the game's own links between consoles.
+- Kind 6 kLeave (client -> server), header only: this console left the match.
+- A gone slot's input has type 4 (length 0), which makes the game take the
+  player out on that frame. Not in a two-console match.
+- A tunnel address moves at once to an endpoint that shows its token, so a
+  client that hears nothing for 4 s opens a new socket.
+- The client compares the game's own sync records by their number. The game
+  compares the n-th record of each player, so an input discarded by a fill
+  looked like a desync and ended the match.
+
 ## Lobby
+
+- **Resuming** (v4): the first frame of a connection may be `rsum` with
+  `TOKEN` (16 characters or more, the client's choice), `RECV` (bytes of the
+  stream it has) and, for a new session, `NEW=1`. The server answers `rsum`
+  with its own `RECV`, or with status `gone` if the session is over, and both
+  go on from the byte the other is missing. `rsum` frames are not counted. The
+  server keeps a broken session for 60 s; a `clos` frame ends it at once.
+- `kScreen` closes a game to new players while its host is on Starting
+  Lineups. A player left behind on Select Sides is taken out after 6 s, one
+  who never arrived after 25 s.
+- When a player leaves a running match in which two or more others play on,
+  the `+mgm` about it waits until that match is over.
 
 - Quick match passes over a player whose tunnel has been silent for 8 s
   (`QUIET`), and, behind Fly's proxy, one with no tunnel. A player silent for

@@ -27,8 +27,13 @@ void SaveSetting(std::string_view name, std::string_view value);
 // Takes effect at the next ApplyGameSettings; ends the session's settings.
 void UseDefaultGameSettings(bool use_defaults);
 
-// Period length in minutes, and power-ups on (1) or off (0).
-inline constexpr uint32_t kPeriodLengthSetting = 10, kPowerUpsSetting = 27;
+// Period length in minutes, the goals that win a match, and power-ups on (1)
+// or off (0).
+inline constexpr uint32_t kPeriodLengthSetting = 10, kScoreToWinSetting = 26,
+                          kPowerUpsSetting = 27;
+// A score to win that no match reaches, so only the clock ends it (3 periods,
+// then overtime). The game takes 0 as already reached.
+inline constexpr int32_t kNoScoreToWin = 99;
 
 // What the online session's host chose (setting id -> value), used on top of
 // the defaults until the session is left. Every console gets the same ones.

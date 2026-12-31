@@ -1,29 +1,35 @@
-// NHL 3 on 3 launcher for Linux (SDL3 + Dear ImGui), the counterpart of
-// nhl3on3_launcher.ps1 on Windows: edits nhl3on3.toml beside the nhl3on3
-// binary and starts the game. Lines in the file that the launcher doesn't
-// manage are kept as they are, and settings left at their defaults are
-// omitted from the file. Keep the settings in step with the PowerShell one.
-// It also updates the whole folder from the latest GitHub release.
+// NHL 3 on 3 launcher (SDL3 + Dear ImGui): edits nhl3on3.toml beside the game
+// and starts it. Every setting with a known set of values is picked from a
+// list; a value the list doesn't have (typed into the file by hand) is shown
+// as "Custom" and kept. Lines in the file that the launcher doesn't manage
+// are kept as they are, and settings left at their defaults are omitted.
+// It also installs the custom roster and updates the whole folder from the
+// latest GitHub release.
 
 #include <SDL3/SDL.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <SDL3/SDL_main.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cfloat>
-#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
+#include "nhl3on3_launcher_platform.h"
 #include "nhl3on3_launcher_window.h"
 #include "nhl3on3_updater.h"
 
@@ -31,9 +37,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Bool: checkbox. Choice: fixed list. Edit: list or typed value. Text: typed
-// value. Size: a window_width / window_height pair chosen from a list.
-enum class Kind { Bool, Choice, Edit, Text, Size };
+// Bool: switch. Choice: list. ChoiceText: list ending in "Custom...", which
+// opens a text field. Text: text field. Size: a list that sets the
+// window_width / window_height pair.
+enum class Kind { Bool, Choice, ChoiceText, Text, Size };
 enum class Toml { Bool, Int, String };
 
 struct Setting {
@@ -44,86 +51,95 @@ struct Setting {
   Toml toml;
   const char* default_value;
   std::vector<std::pair<std::string, std::string>> choices;  // value, label
-  const char* tip = nullptr;
+  const char* tip = "";
 };
 
 const std::vector<Setting> kSettings = {
     {"Display", "fullscreen", "Fullscreen", Kind::Bool, Toml::Bool, "true", {}},
-    {"Display", "window_size", "Window size (windowed)", Kind::Size, Toml::Int, "0x0",
+    {"Display", "window_size", "Window size", Kind::Size, Toml::Int, "0x0",
      {{"0x0", "Default"}, {"1280x720", "1280 x 720"}, {"1600x900", "1600 x 900"},
-      {"1920x1080", "1920 x 1080"}, {"2560x1440", "2560 x 1440"}},
-     "Startup window size when not fullscreen."},
+      {"1920x1080", "1920 x 1080"}, {"2560x1440", "2560 x 1440"},
+      {"1920x800", "1920 x 800 (2.4:1)"}, {"2560x1080", "2560 x 1080 (21:9)"},
+      {"3440x1440", "3440 x 1440 (21:9)"}, {"3840x1600", "3840 x 1600 (2.4:1)"},
+      {"720x1280", "720 x 1280 (portrait)"}},
+     "The window's size at startup when fullscreen is off."},
     {"Display", "monitor", "Monitor", Kind::Choice, Toml::Int, "0",
-     {{"0", "Default"}, {"1", "1 (primary)"}, {"2", "2"}, {"3", "3"}, {"4", "4"}}},
-    {"Display", "aspect_ratio", "Aspect ratio", Kind::Edit, Toml::String, "16:9",
-     {{"16:9", "16:9"}, {"16:10", "16:10"}, {"21:9", "21:9"}, {"32:9", "32:9"}, {"auto", "auto"}},
-     "Wider than 16:9 widens the in-game camera (ultrawide).\n'auto' matches the desktop; you "
-     "can also type W:H or a resolution such as 3440x1440."},
-    {"Display", "portrait_camera", "Portrait: match camera", Kind::Choice, Toml::String,
-     "topdown", {{"topdown", "Top-down (whole rink)"}, {"classic", "Classic (tilted, follows play)"},
-                 {"game", "Game camera"}},
-     "Portrait aspect ratios only. Classic is closer and more tilted, like old-school hockey "
-     "games, and scrolls up and down the rink with the play."},
-    {"Display", "topdown_direction", "Portrait: top of screen", Kind::Choice, Toml::String,
-     "auto", {{"auto", "Auto"}, {"reverse", "Reverse"}},
+     {{"0", "Default"}, {"1", "Monitor 1 (primary)"}, {"2", "Monitor 2"}, {"3", "Monitor 3"},
+      {"4", "Monitor 4"}}},
+    {"Display", "aspect_ratio", "Aspect ratio", Kind::Choice, Toml::String, "16:9",
+     {{"auto", "Match my display"}, {"16:9", "16:9"}, {"16:10", "16:10"}, {"4:3", "4:3"},
+      {"21:9", "21:9 (ultrawide)"}, {"2.4:1", "2.4:1 (3840 x 1600)"},
+      {"32:9", "32:9 (super ultrawide)"}, {"9:16", "9:16 (portrait)"},
+      {"9:21", "9:21 (tall portrait)"}},
+     "Wider than 16:9 shows more of the rink at the sides; portrait shows it standing up."},
+    {"Display", "portrait_camera", "Portrait camera", Kind::Choice, Toml::String, "topdown",
+     {{"topdown", "Top-down (whole rink)"}, {"classic", "Classic (follows the play)"},
+      {"game", "Game camera"}},
+     "Portrait only. Classic is closer and more tilted, like old-school hockey games, and "
+     "scrolls up and down the rink with the play."},
+    {"Display", "topdown_direction", "Portrait top end", Kind::Choice, Toml::String, "auto",
+     {{"auto", "Auto"}, {"reverse", "Reverse"}},
      "Portrait top-down camera only. Reverse puts the other end of the rink at the top."},
-    {"Display", "portrait_ui_position", "Portrait: HUD position", Kind::Choice, Toml::String,
-     "top", {{"top", "Top"}, {"center", "Center"}, {"bottom", "Bottom"}},
-     "Where the scoreboard and menus sit in a portrait window."},
-    {"Display", "fps_cap", "Frame rate cap", Kind::Edit, Toml::String, "60",
-     {{"60", "60"}, {"90", "90"}, {"120", "120"}, {"144", "144"}, {"165", "165"},
-      {"240", "240"}, {"display", "display"}, {"unlocked", "unlocked"}},
-     "60 is stock. Any value from 24 to 500, 'display' (your display's refresh rate; "
-     "unlocked on Linux), or 'unlocked' (as fast as your PC can render). Matches run at "
-     "half the cap or less."},
+    {"Display", "portrait_ui_position", "Portrait scoreboard", Kind::Choice, Toml::String, "top",
+     {{"top", "Top"}, {"center", "Center"}, {"bottom", "Bottom"}},
+     "Where the scoreboard and menus sit in a portrait picture."},
+    {"Display", "fps_cap", "Frame rate limit", Kind::Choice, Toml::String, "60",
+     {{"60", "60 fps (original)"}, {"72", "72 fps"}, {"75", "75 fps"}, {"90", "90 fps"},
+      {"120", "120 fps"}, {"144", "144 fps"}, {"165", "165 fps"}, {"180", "180 fps"},
+      {"200", "200 fps"}, {"240", "240 fps"}, {"360", "360 fps"},
+      {"display", "Match my display"}, {"unlocked", "Unlimited"}},
+     "Matches run at half this rate or less."},
     {"Display", "vsync", "VSync", Kind::Bool, Toml::Bool, "true", {},
-     "Shows each frame in sync with the display, so the picture never tears. Off has "
-     "slightly lower latency but may tear without a G-Sync / FreeSync display. Does not "
-     "change the frame rate cap."},
+     "Stops the picture from tearing. Off has slightly lower latency, but may tear without a "
+     "G-Sync or FreeSync display."},
 
     {"Graphics", "render_quality", "Internal resolution", Kind::Choice, Toml::String, "",
-     {{"", "Native (720p)"}, {"2x", "2x (1440p)"}, {"3x", "3x (2160p)"}}},
-    {"Graphics", "anisotropic_override", "Anisotropic filtering", Kind::Choice, Toml::Int, "3",
+     {{"", "720p (original)"}, {"2x", "1440p (2x)"}, {"3x", "2160p (3x)"}},
+     "Higher is sharper and needs a faster graphics card."},
+    {"Graphics", "anisotropic_override", "Texture filtering", Kind::Choice, Toml::Int, "3",
      {{"-1", "Game default"}, {"0", "Off"}, {"1", "1x"}, {"2", "2x"}, {"3", "4x"}, {"4", "8x"},
-      {"5", "16x"}}},
-    {"Graphics", "native_2x_msaa", "Native 2x MSAA", Kind::Bool, Toml::Bool, "true", {}},
-    {"Graphics", "legacy_renderer", "Use legacy renderer", Kind::Bool, Toml::Bool, "false",
-     {}, "Draw with the older, slower renderer (Xenos emulation). Only for problems with the normal "
-         "one: 16:9 only. Restart after changing."},
+      {"5", "16x"}},
+     "Anisotropic filtering: keeps the ice and boards sharp in the distance."},
+    {"Graphics", "native_2x_msaa", "Smooth edges (2x MSAA)", Kind::Bool, Toml::Bool, "true", {}},
     {"Graphics", "native_renderer_api", "Graphics API", Kind::Choice, Toml::String, "auto",
      {{"auto", "Auto"}, {"d3d12", "Direct3D 12"}, {"vulkan", "Vulkan"}},
-     "Not used by the legacy renderer. Auto picks Direct3D 12 on Windows and Vulkan elsewhere. "
-     "Restart after changing."},
+     "Auto picks Direct3D 12 on Windows and Vulkan elsewhere."},
+    {"Graphics", "legacy_renderer", "Legacy renderer", Kind::Bool, Toml::Bool, "false", {},
+     "An older, slower renderer, 16:9 only. Turn it on only if the normal one has problems."},
 
+    {"Game", "custom_roster", "Custom roster", Kind::Bool, Toml::Bool, "true", {},
+     "Play downloads the latest custom roster first. Off plays the original arcade roster."},
     {"Game", "skip_intro", "Skip intro movie", Kind::Bool, Toml::Bool, "true", {}},
     {"Game", "audio_mute", "Mute audio", Kind::Bool, Toml::Bool, "false", {}},
+#if defined(_WIN32)
+    {"Game", "input_backend", "Controller input", Kind::Choice, Toml::String, "sdl",
+     {{"sdl", "SDL (all controllers)"}, {"xinput", "XInput (Xbox controllers)"}}},
+#endif
     {"Game", "mnk_mode", "Keyboard as controller", Kind::Bool, Toml::Bool, "false", {}},
-
-    {"VR", "vr", "VR headset (OpenXR)", Kind::Bool, Toml::Bool, "false", {},
-     "Matches on a table rink you can walk around, menus on a virtual screen. Windows only.\n"
-     "Needs an OpenXR runtime (Virtual Desktop VDXR, SteamVR, Oculus). Press both sticks or F9 to recenter."},
+    {"Game", "vr", "VR headset (OpenXR)", Kind::Bool, Toml::Bool, "false", {},
+     "Windows only. Matches on a table rink you can walk around, menus on a virtual screen. "
+     "Press both sticks or F9 to recenter."},
 
     {"Online", "online", "Online play", Kind::Bool, Toml::Bool, "false", {}},
     {"Online", "online_gamertag", "Gamertag", Kind::Text, Toml::String, "", {},
-     "Up to 15 characters; empty uses the profile name."},
-    {"Online", "online_server", "Server", Kind::Text, Toml::String, "nhl3on3-turtle.fly.dev", {},
-     "Host name or IP address of the NHL 3 on 3 server."},
-    {"Online", "online_tunnel", "Connect through server", Kind::Bool, Toml::Bool, "true", {},
-     "Sends game traffic through the server so no ports need forwarding.\nTurn off only to "
-     "connect to players directly (LAN or VPN)."},
-    {"Online", "online_ip", "Advertised IP", Kind::Text, Toml::String, "", {},
-     "Only used when not connecting through the server.\nEmpty detects the LAN address; set a "
-     "VPN address (Radmin, ZeroTier) to play over it."},
+     "The name other players see, up to 15 characters."},
+    {"Online", "online_server", "Server", Kind::ChoiceText, Toml::String, "nhl3on3-turtle.fly.dev",
+     {{"nhl3on3-turtle.fly.dev", "Public server"}},
+     "Pick Custom to enter the host name or IP address of another server."},
+    {"Online", "online_tunnel", "Connection", Kind::Choice, Toml::Bool, "true",
+     {{"true", "Through the server"}, {"false", "Directly to players"}},
+     "Through the server needs no open ports. Direct is for a LAN or VPN."},
+    {"Online", "online_ip", "My address", Kind::ChoiceText, Toml::String, "",
+     {{"", "Detect automatically"}},
+     "Direct connections only. Pick Custom to enter a VPN address (Radmin, ZeroTier)."},
 };
 
 constexpr const char* kMarkerLine = "# Set by the NHL3on3 launcher";
 
 fs::path g_dir, g_exe, g_config, g_args_path, g_roster_root;
 std::map<std::string, std::string> g_values;  // setting key -> value
-std::string g_args;
-std::string g_roster_status;
-bool g_custom_roster = true;
-bool g_relaunch = false;
+std::set<std::string> g_custom;  // ChoiceText settings showing their text field
+std::string g_args;              // nhl3on3_launcher_args.txt, passed to the game
 bool g_recomp = false;
 
 std::string Trim(const std::string& s) {
@@ -173,32 +189,50 @@ std::string FormatValue(const std::string& value, Toml toml) {
   return out + "\"";
 }
 
+const Setting& Find(const std::string& key) {
+  return *std::find_if(kSettings.begin(), kSettings.end(),
+                       [&](const Setting& s) { return key == s.key; });
+}
+
+const std::string* ChoiceLabel(const Setting& s, const std::string& value) {
+  for (const auto& [v, label] : s.choices) {
+    if (v == value) return &label;
+  }
+  return nullptr;
+}
+
+void SetDefaults() {
+  g_custom.clear();
+  for (const Setting& s : kSettings) g_values[s.key] = s.default_value;
+}
+
 void Load() {
   std::map<std::string, std::string> file;
   for (const std::string& line : ReadLines(g_config)) {
     std::string key, value;
     if (ParseLine(line, key, value)) file[key] = value;
   }
+  SetDefaults();
   for (const Setting& s : kSettings) {
     if (s.kind == Kind::Size) {
       const std::string w = file.count("window_width") ? file["window_width"] : "0";
       const std::string h = file.count("window_height") ? file["window_height"] : "0";
       g_values[s.key] = w + "x" + h;
-    } else {
-      g_values[s.key] = file.count(s.key) ? file[s.key] : s.default_value;
+    } else if (file.count(s.key)) {
+      g_values[s.key] = file[s.key];
     }
+    if (s.kind == Kind::ChoiceText && !ChoiceLabel(s, g_values[s.key])) g_custom.insert(s.key);
   }
   std::ifstream f(g_args_path);
   std::stringstream ss;
   ss << f.rdbuf();
   g_args = Trim(ss.str());
-  g_custom_roster = !file.count("custom_roster") || file["custom_roster"] != "false";
 }
 
 bool Save(std::string& error) {
   // Older launchers wrote these: the server now sizes team play games itself,
   // and legacy_renderer replaced native_renderer.
-  std::set<std::string> managed = {"team_play", "native_renderer", "custom_roster"};
+  std::set<std::string> managed = {"team_play", "native_renderer"};
   for (const Setting& s : kSettings) {
     if (s.kind == Kind::Size) {
       managed.insert("window_width");
@@ -216,8 +250,9 @@ bool Save(std::string& error) {
   while (!lines.empty() && Trim(lines.back()).empty()) lines.pop_back();
   std::vector<std::string> ours;
   for (const Setting& s : kSettings) {
-    const std::string& value = g_values[s.key];
-    if (value == s.default_value) continue;
+    std::string value = g_values[s.key];
+    if (s.kind == Kind::Text || s.kind == Kind::ChoiceText) value = Trim(value);
+    if (value == s.default_value || (s.kind == Kind::ChoiceText && value.empty())) continue;
     if (s.kind == Kind::Size) {
       const size_t x = value.find('x');
       ours.push_back("window_width = " + value.substr(0, x));
@@ -226,241 +261,91 @@ bool Save(std::string& error) {
       ours.push_back(std::string(s.key) + " = " + FormatValue(value, s.toml));
     }
   }
-  if (!g_custom_roster) ours.push_back("custom_roster = false");
   if (!ours.empty()) {
     if (!lines.empty()) lines.push_back("");
     lines.push_back(kMarkerLine);
     lines.insert(lines.end(), ours.begin(), ours.end());
   }
+  // Written beside the file and moved over it, so a full disk can't empty it.
+  const fs::path tmp = platform::Path(platform::Utf8(g_config) + ".new");
+  std::error_code ec;
   {
-    std::ofstream f(g_config, std::ios::trunc);
+    std::ofstream f(tmp, std::ios::trunc);
     for (const std::string& line : lines) f << line << '\n';
-    if (!f) {
-      error = "Couldn't write " + g_config.string();
+    f.close();
+    if (f) fs::rename(tmp, g_config, ec);
+    if (!f || ec) {
+      error = "Couldn't write " + platform::Utf8(g_config);
+      fs::remove(tmp, ec);
       return false;
     }
   }
-  std::error_code ec;
-  if (!Trim(g_args).empty()) {
-    std::ofstream f(g_args_path, std::ios::trunc);
-    f << Trim(g_args);
-  } else {
-    fs::remove(g_args_path, ec);
-  }
+  if (g_args.empty()) fs::remove(g_args_path, ec);
   return true;
 }
 
-// Splits the extra arguments on spaces; "double quotes" group words.
-std::vector<std::string> SplitArgs(const std::string& text) {
-  std::vector<std::string> out;
-  std::string cur;
-  bool quoted = false, any = false;
-  for (const char c : text) {
-    if (c == '"') {
-      quoted = !quoted;
-      any = true;
-    } else if (!quoted && (c == ' ' || c == '\t')) {
-      if (any) out.push_back(cur);
-      cur.clear();
-      any = false;
-    } else {
-      cur += c;
-      any = true;
-    }
-  }
-  if (any) out.push_back(cur);
-  return out;
-}
-
-int Run(const std::vector<std::string>& args) {
-  const pid_t pid = fork();
-  if (pid < 0) return 1;
-  if (pid == 0) {
-    std::vector<char*> argv;
-    for (const std::string& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-    argv.push_back(nullptr);
-    execvp(argv[0], argv.data());
-    _exit(127);
-  }
-  int status = 0;
-  if (waitpid(pid, &status, 0) < 0) return 1;
-  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-}
-
-bool HttpUrl(const std::string& url) {
-  return url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0;
-}
-
-// curl/wget write the zip to stdout and this process writes the file, so a
-// confined curl (snap) never has to open the destination path.
-bool DownloadUrl(const std::string& url, const fs::path& dest, std::string& error) {
-  int fds[2];
-  if (pipe(fds) != 0) {
-    error = "Couldn't download the custom roster.";
-    return false;
-  }
-  const pid_t pid = fork();
-  if (pid < 0) {
-    close(fds[0]);
-    close(fds[1]);
-    error = "Couldn't download the custom roster.";
-    return false;
-  }
-  if (pid == 0) {
-    close(fds[0]);
-    dup2(fds[1], STDOUT_FILENO);
-    close(fds[1]);
-    execlp("curl", "curl", "-fsSL", "--max-time", "180", url.c_str(), static_cast<char*>(nullptr));
-    execlp("wget", "wget", "-q", "-O", "-", "--timeout=180", url.c_str(), static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  close(fds[1]);
-
-  std::ofstream out(dest, std::ios::binary | std::ios::trunc);
-  if (!out) {
-    close(fds[0]);
-    waitpid(pid, nullptr, 0);
-    error = "Couldn't write the roster download to " + dest.string();
-    return false;
-  }
-
-  char buf[1 << 16];
-  bool write_ok = true;
-  while (true) {
-    const ssize_t n = read(fds[0], buf, sizeof(buf));
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      write_ok = false;
-      break;
-    }
-    if (n == 0) break;
-    out.write(buf, n);
-    if (!out) {
-      write_ok = false;
-      break;
-    }
-  }
-  close(fds[0]);
-  out.close();
-
-  int status = 0;
-  waitpid(pid, &status, 0);
-  std::error_code ec;
-  const bool downloaded = WIFEXITED(status) && WEXITSTATUS(status) == 0 && write_ok &&
-                          fs::is_regular_file(dest, ec) && fs::file_size(dest, ec) > 0;
-  if (!downloaded) {
-    error = "Couldn't download the custom roster to " + dest.string();
-    return false;
-  }
-  return true;
-}
-
-// rename() fails across filesystems, which is normal when the install is on
-// another mount than the download folder.
-bool MovePath(const fs::path& from, const fs::path& to) {
-  std::error_code ec;
-  fs::rename(from, to, ec);
-  if (!ec) return true;
-  fs::remove_all(to, ec);
-  ec.clear();
-  fs::copy(from, to, fs::copy_options::recursive, ec);
-  if (ec) return false;
-  fs::remove_all(from, ec);
-  return fs::exists(to);
-}
+// --- Custom roster ----------------------------------------------------------
 
 constexpr const char* kDefaultRosterUrl =
     "https://github.com/startupandhold/3on3ArcadeRecomp/releases/download/roster/NHL3on3-roster.zip";
 
-std::string RosterUrl() {
-  const char* raw = std::getenv("NHL3ON3_ROSTER_URL");
-  const std::string url = raw ? Trim(raw) : "";
-  return url.empty() ? kDefaultRosterUrl : url;
-}
-
-// Pulls NHL3on3-roster.zip from the hosted roster release and installs
-// roster/ next to the game, or in RecompLauncher's data folder.
-// NHL3ON3_ROSTER_URL overrides the built-in URL. Only the pack files the
-// game reads are kept: roster.json, version.txt, README.txt, headshots/*.png.
+// Installs the pack from the hosted roster release as roster/ next to the
+// game, or in RecompLauncher's data folder. NHL3ON3_ROSTER_URL overrides the
+// built-in URL. Only the files the game reads are kept: roster.json,
+// version.txt, README.txt, headshots/*.png.
 bool DownloadRoster(std::string& error) {
-  const std::string url = RosterUrl();
-  if (!HttpUrl(url)) {
+  std::string url = Trim(platform::Env("NHL3ON3_ROSTER_URL"));
+  if (url.empty()) url = kDefaultRosterUrl;
+  if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0) {
     error = "The roster URL must be an http or https URL.";
     return false;
   }
-
-  std::error_code ec;
-  fs::create_directories(g_roster_root, ec);
-  // Stage next to the install so the zip stays on the same filesystem as
-  // roster/, and so the download stays inside the game or RecompLauncher data
-  // folder.
+  // Staged next to the install, so every move stays on one filesystem.
   const fs::path tmp = g_roster_root / "roster-download";
+  const fs::path zip = tmp / "roster.zip", unpacked = tmp / "unpacked", incoming = tmp / "incoming";
+  std::error_code ec;
   fs::remove_all(tmp, ec);
-  ec.clear();
-  const fs::path zip = tmp / "roster.zip";
-  const fs::path incoming = tmp / "incoming";
+  fs::create_directories(unpacked, ec);
   fs::create_directories(incoming / "headshots", ec);
-  if (ec) {
-    error = "Couldn't write the roster download to " + tmp.string();
-    return false;
-  }
-
-  if (!DownloadUrl(url, zip, error)) {
+  const auto fail = [&](const std::string& message) {
+    error = message;
     fs::remove_all(tmp, ec);
     return false;
-  }
+  };
+  if (ec) return fail("Couldn't write to " + platform::Utf8(tmp));
+  if (!platform::HttpDownload(url, zip)) return fail("Couldn't download the custom roster.");
+  if (!platform::Unpack(zip, unpacked)) return fail("The custom roster download is damaged.");
 
-  const char* extract =
-      "import pathlib, sys, zipfile\n"
-      "zip_path, dest = sys.argv[1], pathlib.Path(sys.argv[2])\n"
-      "allowed = {'roster.json', 'version.txt', 'README.txt'}\n"
-      "with zipfile.ZipFile(zip_path) as z:\n"
-      "    for info in z.infolist():\n"
-      "        name = info.filename.replace('\\\\', '/')\n"
-      "        if name.endswith('/'):\n"
-      "            continue\n"
-      "        parts = pathlib.PurePosixPath(name).parts\n"
-      "        if '..' in parts or name.startswith('/'):\n"
-      "            raise SystemExit('bad path in roster zip')\n"
-      "        if parts and parts[0] == 'roster':\n"
-      "            parts = parts[1:]\n"
-      "        if len(parts) == 1 and parts[0] in allowed:\n"
-      "            out = dest / parts[0]\n"
-      "        elif len(parts) == 2 and parts[0] == 'headshots' and parts[1].lower().endswith('.png'):\n"
-      "            out = dest / 'headshots' / parts[1]\n"
-      "        else:\n"
-      "            continue\n"
-      "        out.parent.mkdir(parents=True, exist_ok=True)\n"
-      "        out.write_bytes(z.read(info))\n";
-  if (Run({"python3", "-c", extract, zip.string(), incoming.string()}) != 0) {
-    error = "The downloaded file isn't a roster zip with roster.json.";
-    fs::remove_all(tmp, ec);
-    return false;
+  const fs::path root = fs::is_directory(unpacked / "roster", ec) ? unpacked / "roster" : unpacked;
+  const auto keep = [&](const fs::path& name) {
+    if (fs::is_regular_file(fs::symlink_status(root / name, ec))) {
+      fs::copy_file(root / name, incoming / name, fs::copy_options::overwrite_existing, ec);
+    }
+  };
+  for (const char* name : {"roster.json", "version.txt", "README.txt"}) keep(name);
+  for (const auto& entry : fs::directory_iterator(root / "headshots", ec)) {
+    std::string extension = entry.path().extension().string();
+    for (char& c : extension) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (extension == ".png") keep(fs::path("headshots") / entry.path().filename());
   }
   if (!fs::is_regular_file(incoming / "roster.json", ec)) {
-    error = "The downloaded zip has no roster.json.";
-    fs::remove_all(tmp, ec);
-    return false;
+    return fail("The custom roster download has no roster.json.");
   }
 
-  const fs::path dest = g_roster_root / "roster";
-  const fs::path backup = g_roster_root / "roster.old";
+  const fs::path dest = g_roster_root / "roster", backup = g_roster_root / "roster.old";
   fs::remove_all(backup, ec);
-  if (fs::exists(dest, ec) && !MovePath(dest, backup)) {
-    error = "Couldn't install the roster into " + dest.string();
-    fs::remove_all(tmp, ec);
-    return false;
+  ec.clear();
+  if (fs::exists(dest, ec)) fs::rename(dest, backup, ec);
+  if (!ec) {
+    fs::rename(incoming, dest, ec);
+    if (ec && fs::exists(backup)) {
+      std::error_code undo;
+      fs::rename(backup, dest, undo);
+    }
   }
-  fs::create_directories(g_roster_root, ec);
-  if (!MovePath(incoming, dest) || !fs::is_regular_file(dest / "roster.json")) {
-    if (fs::exists(backup)) MovePath(backup, dest);
-    error = "Couldn't install the roster into " + dest.string();
-    fs::remove_all(tmp, ec);
-    return false;
-  }
+  if (ec) return fail("Couldn't install the custom roster into " + platform::Utf8(dest));
   fs::remove_all(backup, ec);
   fs::remove_all(tmp, ec);
-  g_roster_status = "Roster installed in " + dest.string();
   return true;
 }
 
@@ -469,324 +354,540 @@ bool RosterInstalled() {
   return fs::is_regular_file(g_roster_root / "roster" / "roster.json", ec);
 }
 
-// Play with custom roster downloads the hosted pack. A failed refresh keeps
-// an already installed pack so Play can still start.
-bool EnsureRoster(std::string& error) {
-  const bool installed = RosterInstalled();
-  if (DownloadRoster(error)) return true;
-  if (installed) {
-    g_roster_status = "Using the installed custom roster.";
-    error.clear();
-    return true;
+// --- Starting the game ------------------------------------------------------
+
+// Play downloads the roster on a thread, so the window stays alive.
+std::thread g_roster_thread;
+std::atomic<bool> g_roster_busy{false}, g_roster_done{false};
+std::string g_roster_error;  // written by the thread before g_roster_done
+std::string g_error;         // shown under the Play button
+
+bool StartGame() { return platform::StartProgram(g_exe, g_args, g_error); }
+
+// Returns true once the game runs and the launcher can close.
+bool Play() {
+  g_error.clear();
+  std::error_code ec;
+  if (!fs::is_regular_file(g_exe, ec)) {
+    g_error = std::string(platform::kGameName) + " isn't in " + platform::Utf8(g_dir);
+    return false;
   }
+  if (!Save(g_error)) return false;
+  if (g_values["custom_roster"] != "true") return StartGame();
+  g_roster_busy = true;
+  g_roster_done = false;
+  g_roster_thread = std::thread([] {
+    g_roster_error.clear();
+    // A failed refresh keeps the installed pack.
+    if (DownloadRoster(g_roster_error) || RosterInstalled()) g_roster_error.clear();
+    g_roster_done = true;
+  });
   return false;
 }
 
-bool Play(std::string& error) {
-  if (access(g_exe.c_str(), X_OK) != 0) {
-    error = "nhl3on3 not found (or not executable) in " + g_dir.string();
+// The roster thread's result, once per frame.
+bool PollRoster() {
+  if (!g_roster_busy || !g_roster_done) return false;
+  g_roster_thread.join();
+  g_roster_busy = false;
+  if (!g_roster_error.empty()) {
+    g_error = g_roster_error + " Turn off Custom roster (Settings, Game) to play without it.";
     return false;
   }
-  if (!Save(error)) return false;
-  if (g_custom_roster && !EnsureRoster(error)) return false;
-  std::vector<std::string> args = SplitArgs(Trim(g_args));
-  args.insert(args.begin(), g_exe.string());
-  const pid_t pid = fork();
-  if (pid < 0) {
-    error = "Couldn't start the game";
-    return false;
-  }
-  if (pid == 0) {
-    setsid();
-    if (chdir(g_dir.c_str()) != 0) _exit(127);
-    std::vector<char*> argv;
-    for (std::string& a : args) argv.push_back(a.data());
-    argv.push_back(nullptr);
-    execv(argv[0], argv.data());
-    _exit(127);
-  }
-  return true;
+  return StartGame();
 }
 
-const std::string* ChoiceLabel(const Setting& s, const std::string& value) {
-  for (const auto& [v, label] : s.choices) {
-    if (v == value) return &label;
+// --- Window -----------------------------------------------------------------
+
+constexpr int kWidth = 1000, kHeight = 600, kArtWidth = 400;
+
+// Arena dark, ice white, and the rink's red line and blue lines.
+constexpr ImU32 Rgb(int r, int g, int b, int a = 255) { return IM_COL32(r, g, b, a); }
+constexpr ImU32 kBack = Rgb(10, 20, 34), kFrame = Rgb(27, 48, 80), kFrameHover = Rgb(38, 66, 106);
+constexpr ImU32 kText = Rgb(238, 244, 250), kMuted = Rgb(141, 162, 186), kIce = Rgb(150, 205, 255);
+constexpr ImU32 kRed = Rgb(215, 38, 61), kRedHover = Rgb(236, 58, 82);
+constexpr ImU32 kBlue = Rgb(31, 111, 209), kBlueHover = Rgb(58, 134, 230);
+
+enum class Page { kHome, kSettings };
+Page g_page = Page::kHome;
+std::string g_tab = "Display";
+bool g_focus = true;  // put the keyboard / controller focus on the page's first item
+float g_scale = 1;
+ImFont* g_title_font = nullptr;
+
+ImFont* AddFont(std::initializer_list<const char*> paths) {
+  for (const char* path : paths) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) continue;
+    if (ImFont* font = ImGui::GetIO().Fonts->AddFontFromFileTTF(path, 18)) return font;
   }
   return nullptr;
 }
 
-void Tip(const Setting& s) {
-  if (s.tip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", s.tip);
+void ApplyStyle() {
+  ImGuiStyle& style = ImGui::GetStyle();
+  ImGui::StyleColorsDark();
+  style.WindowPadding = ImVec2(28, 24);
+  style.FramePadding = ImVec2(12, 7);
+  style.ItemSpacing = ImVec2(10, 9);
+  style.FrameRounding = style.PopupRounding = style.TabRounding = 5;
+  style.ScrollbarRounding = 6;
+  style.ScrollbarSize = 12;
+  style.WindowBorderSize = 0;
+  style.ScaleAllSizes(g_scale);
+  style.FontScaleDpi = g_scale;
+  const auto set = [&](std::initializer_list<ImGuiCol> slots, ImU32 color) {
+    for (const ImGuiCol slot : slots) style.Colors[slot] = ImGui::ColorConvertU32ToFloat4(color);
+  };
+  set({ImGuiCol_Text}, kText);
+  set({ImGuiCol_TextDisabled}, kMuted);
+  set({ImGuiCol_WindowBg}, kBack);
+  set({ImGuiCol_PopupBg}, Rgb(18, 34, 58));
+  set({ImGuiCol_Button, ImGuiCol_FrameBg, ImGuiCol_Header}, kFrame);
+  set({ImGuiCol_ButtonHovered, ImGuiCol_FrameBgHovered, ImGuiCol_HeaderHovered}, kFrameHover);
+  set({ImGuiCol_ButtonActive, ImGuiCol_FrameBgActive, ImGuiCol_HeaderActive}, kBlue);
+  set({ImGuiCol_NavCursor, ImGuiCol_CheckMark}, kIce);
+  set({ImGuiCol_Border, ImGuiCol_Separator}, Rgb(38, 66, 99));
 }
 
-// An InputText bound to a std::string.
-bool InputString(const char* id, std::string& value, float width) {
+bool ColorButton(const char* label, ImVec2 size, ImU32 color, ImU32 hover) {
+  ImGui::PushStyleColor(ImGuiCol_Button, color);
+  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hover);
+  ImGui::PushStyleColor(ImGuiCol_ButtonActive, hover);
+  const bool pressed = ImGui::Button(label, size);
+  ImGui::PopStyleColor(3);
+  return pressed;
+}
+
+// The left side: a rink seen from above, its end glowing under the title.
+void DrawArt(ImDrawList* draw, ImVec2 origin, ImVec2 size) {
+  const float s = g_scale;
+  const auto at = [&](float x, float y) { return ImVec2(origin.x + x * s, origin.y + y * s); };
+  const ImVec2 end(origin.x + size.x, origin.y + size.y);
+  draw->PushClipRect(origin, end, true);
+  const ImU32 top = Rgb(28, 66, 118), low = Rgb(8, 16, 30);
+  draw->AddRectFilledMultiColor(origin, end, top, Rgb(20, 46, 86), low, low);
+  // Skate marks.
+  const ImU32 mark = Rgb(190, 225, 255, 20);
+  for (int i = 0; i < 26; ++i) {
+    const float x = float((i * 137) % 400), y = float((i * 251) % 600), r = 60 + float((i * 53) % 90);
+    draw->PathArcTo(at(x, y), r * s, float(i), float(i) + 0.9f, 20);
+    draw->PathStroke(mark, 0, 1.5f * s);
+  }
+  const ImU32 board = Rgb(150, 205, 255, 70), red = Rgb(215, 38, 61, 170), blue = Rgb(58, 134, 230, 170);
+  draw->AddRect(at(40, -190), at(360, 560), board, 96 * s, 0, 3 * s);
+  // Goal line, crease and net.
+  draw->AddLine(at(48, 486), at(352, 486), red, 2 * s);
+  draw->PathArcTo(at(200, 486), 34 * s, 3.14159f, 6.28318f, 24);
+  draw->PathFillConvex(Rgb(58, 134, 230, 60));
+  draw->PathArcTo(at(200, 486), 34 * s, 3.14159f, 6.28318f, 24);
+  draw->PathStroke(red, 0, 2 * s);
+  draw->AddRect(at(182, 487), at(218, 502), Rgb(238, 244, 250, 130), 5 * s, 0, 2 * s);
+  // Faceoff circles.
+  for (const float x : {118.0f, 282.0f}) {
+    draw->AddCircle(at(x, 390), 48 * s, red, 48, 2 * s);
+    draw->AddCircleFilled(at(x, 390), 5 * s, red);
+  }
+  // Blue line and centre line.
+  draw->AddRectFilled(at(42, 296), at(358, 304), blue);
+  draw->AddRectFilled(at(42, 96), at(358, 104), red);
+  draw->AddCircle(at(200, 100), 56 * s, blue, 48, 2 * s);
+
+  // Title, on a dark band so the markings don't cross it.
+  draw->AddRectFilledMultiColor(at(0, 120), at(400, 200), Rgb(8, 16, 30, 0), Rgb(8, 16, 30, 0),
+                                Rgb(8, 16, 30, 215), Rgb(8, 16, 30, 215));
+  draw->AddRectFilled(at(0, 200), at(400, 268), Rgb(8, 16, 30, 215));
+  draw->AddRectFilledMultiColor(at(0, 268), at(400, 330), Rgb(8, 16, 30, 215), Rgb(8, 16, 30, 215),
+                                Rgb(8, 16, 30, 0), Rgb(8, 16, 30, 0));
+  const auto centered = [&](const char* text, float y, float px, ImU32 color) {
+    ImGui::PushFont(g_title_font, px);
+    const ImVec2 extent = ImGui::CalcTextSize(text);
+    const ImVec2 pos(origin.x + (size.x - extent.x) / 2, origin.y + y * s);
+    draw->AddText(ImVec2(pos.x + 2 * s, pos.y + 3 * s), Rgb(0, 0, 0, 160), text);
+    draw->AddText(pos, color, text);
+    ImGui::PopFont();
+  };
+  centered("3 ON 3", 164, 70, kText);
+  centered("NHL ARCADE", 240, 30, kIce);
+  // Rink stripes along the right edge: blue, red, blue.
+  const float third = size.y / 3, x = end.x - 4 * s;
+  draw->AddRectFilled(ImVec2(x, origin.y), end, kBlue);
+  draw->AddRectFilled(ImVec2(x, origin.y + third), ImVec2(end.x, origin.y + 2 * third), kRed);
+  draw->PopClipRect();
+}
+
+// A line of news above the buttons: updates, or who else keeps the folder.
+void UpdateBanner(const updater::Status& update) {
+  std::string text;
+  const char* button = nullptr;
+  switch (update.state) {
+    case updater::State::kAvailable:
+      text = update.latest + " is out. You have " + update.version + ".";
+      button = "Update";
+      break;
+    case updater::State::kDownloading:
+      text = "Downloading " + update.latest + "...";
+      if (update.progress >= 0) text += " " + std::to_string(int(update.progress * 100)) + "%";
+      break;
+    case updater::State::kInstalling:
+      text = "Installing " + update.latest + "...";
+      break;
+    case updater::State::kFailed:
+      text = "Update failed: " + update.message;
+      button = "Retry";
+      break;
+    default:
+      if (!g_recomp) return;
+      text = "RecompLauncher keeps this up to date.";
+  }
+  const float width = ImGui::GetContentRegionAvail().x, right = 110 * g_scale;
+  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width - (button ? right + 10 * g_scale : 0));
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(text.c_str());
+  ImGui::PopTextWrapPos();
+  if (button) {
+    ImGui::SameLine(ImGui::GetStyle().WindowPadding.x + width - right);
+    if (ColorButton(button, ImVec2(right, 0), kBlue, kBlueHover)) updater::Install();
+  }
+}
+
+// Returns true when the launcher should close.
+bool HomePage(const updater::Status& update) {
+  const bool updating = update.state == updater::State::kDownloading ||
+                        update.state == updater::State::kInstalling;
+  bool close = false;
+  ImGui::TextDisabled("%s", update.version.empty() ? "Development build" : update.version.c_str());
+
+  const ImGuiStyle& style = ImGui::GetStyle();
+  const float play = 72 * g_scale, row = 44 * g_scale;
+  ImGui::SetCursorPosY(200 * g_scale);
+  // What Play will do, in the player's own settings.
+  const auto label = [](const char* key) {
+    const Setting& s = Find(key);
+    const std::string* text = ChoiceLabel(s, g_values[key]);
+    return text ? *text : g_values[key];
+  };
+  const bool fullscreen = g_values["fullscreen"] == "true";
+  ImGui::TextDisabled("%s  |  %s  |  %s", fullscreen ? "Fullscreen" : "Window",
+                      label("aspect_ratio").c_str(), label("fps_cap").c_str());
+  ImGui::TextDisabled("Custom roster %s  |  Online play %s",
+                      g_values["custom_roster"] == "true" ? "on" : "off",
+                      g_values["online"] == "true" ? "on" : "off");
+  ImGui::Spacing();
+
+  ImGui::BeginDisabled(updating || g_roster_busy);
+  if (g_focus) ImGui::SetKeyboardFocusHere();
+  g_focus = false;
+  ImGui::PushFont(g_title_font, 30);
+  if (ColorButton(g_roster_busy ? "GETTING ROSTER..." : "PLAY", ImVec2(-FLT_MIN, play), kRed, kRedHover)) {
+    close = Play();
+  }
+  ImGui::PopFont();
+  const float third = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x * 2) / 3;
+  if (ImGui::Button("Settings", ImVec2(third, row))) {
+    g_page = Page::kSettings;
+    g_focus = true;
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Open folder", ImVec2(third, row))) {
+#if defined(_WIN32)
+    const std::string url = "file:///" + platform::Utf8(g_config.parent_path());
+#else
+    const std::string url = "file://" + platform::Utf8(g_config.parent_path());
+#endif
+    if (!SDL_OpenURL(url.c_str())) g_error = "Couldn't open the folder.";
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (ImGui::Button("Quit", ImVec2(third, row))) close = true;
+  ImGui::Spacing();
+  if (!g_error.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, kRedHover);
+    ImGui::TextWrapped("%s", g_error.c_str());
+    ImGui::PopStyleColor();
+  }
+  ImGui::SetCursorPosY(ImGui::GetWindowHeight() - style.WindowPadding.y - ImGui::GetFrameHeight());
+  UpdateBanner(update);
+  ImGui::Dummy(ImVec2(0, 0));
+  return close;
+}
+
+bool IsPortrait() {
+  const std::string& value = g_values["aspect_ratio"];
+  if (const size_t split = value.find_first_of(":xX"); split != std::string::npos) {
+    return std::atof(value.c_str() + split + 1) > std::atof(value.c_str());
+  }
+  if (value != "auto") return false;
+  const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+  return mode && mode->h > mode->w;
+}
+
+// Settings that would do nothing right now aren't shown.
+bool Visible(const Setting& s) {
+  const std::string key = s.key;
+  if (key == "window_size") return g_values["fullscreen"] != "true";
+  if (key == "portrait_camera" || key == "portrait_ui_position") return IsPortrait();
+  if (key == "topdown_direction") return IsPortrait() && g_values["portrait_camera"] == "topdown";
+  if (key == "native_renderer_api") return g_values["legacy_renderer"] != "true";
+  if (key.rfind("online_", 0) == 0 && g_values["online"] != "true") return false;
+  if (key == "online_ip") return g_values["online_tunnel"] != "true";
+#if !defined(_WIN32)
+  if (key == "vr") return false;
+#endif
+  return true;
+}
+
+bool InputString(const char* id, const char* hint, std::string& value, size_t max) {
   char buffer[256];
   std::snprintf(buffer, sizeof(buffer), "%s", value.c_str());
-  ImGui::SetNextItemWidth(width);
-  if (ImGui::InputText(id, buffer, sizeof(buffer))) {
-    value = buffer;
-    return true;
-  }
-  return false;
+  if (!ImGui::InputTextWithHint(id, hint, buffer, std::min(sizeof(buffer), max + 1))) return false;
+  value = buffer;
+  return true;
 }
 
-void SettingRow(const Setting& s, float column, float width) {
+// An on/off switch; the whole width reacts, like a list does.
+bool Switch(const char* id, bool on) {
+  const float height = ImGui::GetFrameHeight(), width = height * 1.9f;
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  const bool pressed = ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
+  const bool hovered = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  const float inset = 3 * g_scale, radius = height / 2;
+  draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + height),
+                      on ? (hovered ? kBlueHover : kBlue) : (hovered ? kFrameHover : kFrame), radius);
+  draw->AddCircleFilled(ImVec2(on ? pos.x + width - radius : pos.x + radius, pos.y + radius),
+                        radius - inset, on ? Rgb(255, 255, 255) : kMuted, 32);
+  ImGui::SameLine();
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextDisabled("%s", on ? "On" : "Off");
+  return pressed;
+}
+
+const Setting* g_help = nullptr;  // the setting under the mouse or the focus
+
+void SettingRow(const Setting& s) {
+  const float column = 230 * g_scale;
+  const ImVec2 start = ImGui::GetCursorScreenPos();
   ImGui::AlignTextToFramePadding();
   ImGui::TextUnformatted(s.label);
-  Tip(s);
   ImGui::SameLine(column);
   ImGui::PushID(s.key);
+  if (g_focus) ImGui::SetKeyboardFocusHere();
+  g_focus = false;
+  ImGui::SetNextItemWidth(-FLT_MIN);
   std::string& value = g_values[s.key];
+  bool focused = false;
   switch (s.kind) {
-    case Kind::Bool: {
-      bool on = value == "true";
-      if (ImGui::Checkbox("##v", &on)) value = on ? "true" : "false";
+    case Kind::Bool:
+      if (Switch("##v", value == "true")) value = value == "true" ? "false" : "true";
       break;
-    }
     case Kind::Text:
-      InputString("##v", value, width);
+      InputString("##v", "Choose a name", value, 15);
+      focused = ImGui::IsItemFocused();
       break;
-    case Kind::Edit: {
-      const float arrow = ImGui::GetFrameHeight();
-      InputString("##v", value, width - arrow - ImGui::GetStyle().ItemInnerSpacing.x);
-      Tip(s);
-      ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
-      if (ImGui::ArrowButton("##open", ImGuiDir_Down)) ImGui::OpenPopup("choices");
-      if (ImGui::BeginPopup("choices")) {
-        for (const auto& [v, label] : s.choices) {
-          if (ImGui::Selectable(label.c_str(), v == value)) value = v;
-        }
-        ImGui::EndPopup();
-      }
-      break;
-    }
     case Kind::Choice:
+    case Kind::ChoiceText:
     case Kind::Size: {
-      const std::string* current = ChoiceLabel(s, value);
-      if (!current) {
-        value = s.default_value;
-        current = ChoiceLabel(s, value);
-      }
-      ImGui::SetNextItemWidth(width);
-      if (ImGui::BeginCombo("##v", current ? current->c_str() : value.c_str())) {
+      const std::string* current = g_custom.count(s.key) ? nullptr : ChoiceLabel(s, value);
+      const std::string custom =
+          s.kind == Kind::ChoiceText ? "Custom" : "Custom (" + value + ")";
+      const bool open = ImGui::BeginCombo("##v", current ? current->c_str() : custom.c_str(),
+                                          ImGuiComboFlags_HeightLarge);
+      focused = !open && ImGui::IsItemFocused();
+      if (open) {
         for (const auto& [v, label] : s.choices) {
-          if (ImGui::Selectable(label.c_str(), v == value)) value = v;
+          const bool selected = current && v == value;
+          if (ImGui::Selectable(label.c_str(), selected)) {
+            value = v;
+            g_custom.erase(s.key);
+          }
+          if (selected) ImGui::SetItemDefaultFocus();
+        }
+        if (s.kind == Kind::ChoiceText) {
+          if (ImGui::Selectable("Custom...", !current) && current) {
+            g_custom.insert(s.key);
+            value.clear();
+          }
+        } else if (!current) {
+          ImGui::Selectable(custom.c_str(), true);
+          ImGui::SetItemDefaultFocus();
         }
         ImGui::EndCombo();
       }
+      if (g_custom.count(s.key)) {
+        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::SameLine(column);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        InputString("##text", "Host name or IP address", value, 250);
+        focused = focused || ImGui::IsItemFocused();
+      }
       break;
     }
   }
-  Tip(s);
   ImGui::PopID();
+  const ImVec2 end(start.x + ImGui::GetContentRegionAvail().x, ImGui::GetCursorScreenPos().y);
+  if (focused || (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(start, end))) g_help = &s;
 }
 
-// Draws the window; returns false once the launcher should close.
-bool Frame(SDL_Window* window) {
-  const ImGuiViewport* viewport = ImGui::GetMainViewport();
-  ImGui::SetNextWindowPos(viewport->Pos);
-  ImGui::SetNextWindowSize(viewport->Size);
-  ImGui::Begin("launcher", nullptr,
-               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
-  const float scale = ImGui::GetStyle().FontScaleDpi;
-  const float column = 185 * scale, width = 240 * scale;
-  const float footer = ImGui::GetFrameHeightWithSpacing() * 3 + ImGui::GetStyle().ItemSpacing.y * 4;
-  bool keep_open = true;
-  const updater::Status update = updater::Get();
-  const bool updating =
-      update.state == updater::State::kDownloading || update.state == updater::State::kInstalling;
-  if (update.state == updater::State::kRestart) {
-    std::string save_error;
-    Save(save_error);
-    g_relaunch = true;
-    ImGui::End();
-    return false;
+void SettingsPage() {
+  const ImGuiStyle& style = ImGui::GetStyle();
+  std::vector<std::string> tabs;
+  for (const Setting& s : kSettings) {
+    if (tabs.empty() || tabs.back() != s.tab) tabs.push_back(s.tab);
   }
+  size_t tab = size_t(std::find(tabs.begin(), tabs.end(), g_tab) - tabs.begin());
+  if (tab >= tabs.size()) tab = 0;
+  // LB / RB, and the mouse or arrows on the buttons themselves.
+  if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) tab = (tab + 1) % tabs.size(), g_focus = true;
+  if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) tab = (tab + tabs.size() - 1) % tabs.size(), g_focus = true;
+  const float count = float(tabs.size());
+  const float width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x * (count - 1)) / count;
+  for (size_t i = 0; i < tabs.size(); ++i) {
+    if (i) ImGui::SameLine();
+    const bool on = i == tab;
+    if (ColorButton(tabs[i].c_str(), ImVec2(width, 38 * g_scale), on ? kBlue : kFrame,
+                    on ? kBlueHover : kFrameHover)) {
+      tab = i;
+    }
+  }
+  g_tab = tabs[tab];
+  ImGui::Spacing();
 
-  const char* banner = nullptr;
-  const char* update_button = nullptr;
-  std::string banner_text;
-  if (g_recomp) {
-    banner = "RecompLauncher keeps this up to date.";
-  } else if (update.state == updater::State::kAvailable) {
-    banner_text = update.latest + " is out (you have " + update.version + ").";
-    banner = banner_text.c_str();
-    update_button = "UPDATE";
-  } else if (update.state == updater::State::kDownloading) {
-    banner_text = "Downloading " + update.latest + "...";
-    if (update.progress >= 0) {
-      banner_text += " " + std::to_string(int(update.progress * 100)) + "%";
-    }
-    banner = banner_text.c_str();
-  } else if (update.state == updater::State::kInstalling) {
-    banner_text = "Installing " + update.latest + "...";
-    banner = banner_text.c_str();
-  } else if (update.state == updater::State::kFailed) {
-    banner_text = "Update failed: " + update.message;
-    banner = banner_text.c_str();
-    update_button = "RETRY";
+  const float button = 44 * g_scale, help = ImGui::GetTextLineHeightWithSpacing() * 2;
+  g_help = nullptr;
+  ImGui::BeginChild(g_tab.c_str(), ImVec2(0, -(button + help + style.ItemSpacing.y * 2)),
+                    ImGuiChildFlags_NavFlattened);
+  for (const Setting& s : kSettings) {
+    if (g_tab == s.tab && Visible(s)) SettingRow(s);
   }
-  if (banner) {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.28f, 0.52f, 1));
-    ImGui::BeginChild("update", ImVec2(0, ImGui::GetFrameHeightWithSpacing() + 8 * scale),
-                      ImGuiChildFlags_None);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(banner);
-    if (update_button) {
-      ImGui::SameLine(ImGui::GetContentRegionMax().x - 80 * scale);
-      if (ImGui::Button(update_button, ImVec2(80 * scale, 0))) updater::Install();
-    }
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-  }
-
-  ImGui::BeginChild("tabs", ImVec2(0, -footer));
-  if (ImGui::BeginTabBar("tabs")) {
-    std::vector<std::string> tabs;
-    for (const Setting& s : kSettings) {
-      if (tabs.empty() || tabs.back() != s.tab) tabs.push_back(s.tab);
-    }
-    for (const std::string& tab : tabs) {
-      if (ImGui::BeginTabItem(tab.c_str())) {
-        ImGui::Spacing();
-        for (const Setting& s : kSettings) {
-          if (tab == s.tab) SettingRow(s, column, width);
-        }
-        if (tab == "Game") {
-          ImGui::Spacing();
-          ImGui::Separator();
-          ImGui::Spacing();
-          if (!g_roster_status.empty()) {
-            ImGui::TextWrapped("%s", g_roster_status.c_str());
-          } else if (RosterInstalled()) {
-            ImGui::TextWrapped("Custom roster is installed. Play uses it when the box beside Play is on.");
-          } else {
-            ImGui::TextWrapped("Play downloads the custom roster when that box is on.");
-          }
-        }
-        ImGui::EndTabItem();
-      }
-    }
-    ImGui::EndTabBar();
+  if (g_tab == "Game" && !g_args.empty()) {
+    ImGui::Spacing();
+    ImGui::PushTextWrapPos(ImGui::GetContentRegionMax().x - 110 * g_scale);
+    ImGui::TextDisabled("Extra arguments: %s", g_args.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - 100 * g_scale);
+    if (ImGui::Button("Remove", ImVec2(100 * g_scale, 0))) g_args.clear();
   }
   ImGui::EndChild();
 
-  ImGui::Separator();
-  ImGui::AlignTextToFramePadding();
-  ImGui::TextUnformatted("Extra arguments");
-  ImGui::SameLine(column + ImGui::GetStyle().WindowPadding.x);
-  InputString("##args", g_args, -FLT_MIN);
-  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-    ImGui::SetTooltip("Passed to nhl3on3 as-is, for example --log_fps=true --latency_probe=true");
-  }
+  ImGui::BeginChild("help", ImVec2(0, help));
+  if (g_help) ImGui::PushTextWrapPos(0), ImGui::TextDisabled("%s", g_help->tip), ImGui::PopTextWrapPos();
+  ImGui::EndChild();
 
-  ImGui::Checkbox("Play with custom roster", &g_custom_roster);
-  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-    ImGui::SetTooltip("On by default. Play downloads the hosted custom roster,\n"
-                      "then starts the game with that pack. Uncheck to play stock.");
+  const float back = 170 * g_scale;
+  if (ImGui::Button("Reset to defaults", ImVec2(back, button))) SetDefaults();
+  ImGui::SameLine(ImGui::GetStyle().WindowPadding.x + ImGui::GetContentRegionAvail().x - back);
+  const bool leave = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) && !ImGui::IsAnyItemActive() &&
+                     (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                      ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false));
+  if (ColorButton("Done", ImVec2(back, button), kBlue, kBlueHover) || leave) {
+    g_error.clear();
+    Save(g_error);
+    g_page = Page::kHome;
+    g_focus = true;
   }
-
-  const ImVec2 button(80 * scale, 0);
-  if (ImGui::Button("Defaults", button)) {
-    for (const Setting& s : kSettings) g_values[s.key] = s.default_value;
-    g_args.clear();
-    g_custom_roster = true;
-  }
-  const float right = ImGui::GetContentRegionMax().x;
-  ImGui::SameLine(right - button.x * 2 - 10 * scale - ImGui::GetStyle().ItemSpacing.x);
-  std::string error;
-  if (ImGui::Button("Save", button) && !Save(error)) {
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NHL 3 on 3 Arcade", error.c_str(), window);
-  }
-  ImGui::SameLine();
-  ImGui::BeginDisabled(updating);
-  if (ImGui::Button("Play", ImVec2(button.x + 10 * scale, 0)) ||
-      (!updating && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
-                     ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)))) {
-    if (Play(error)) {
-      keep_open = false;
-    } else {
-      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NHL 3 on 3 Arcade", error.c_str(), window);
-    }
-  }
-  ImGui::EndDisabled();
-  ImGui::End();
-  return keep_open;
 }
 
-void LoadFont(float size) {
-  ImGuiIO& io = ImGui::GetIO();
-  for (const char* path : {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                           "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-                           "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                           "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                           "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-                           "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-                           "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"}) {
-    std::error_code ec;
-    if (fs::is_regular_file(path, ec) && io.Fonts->AddFontFromFileTTF(path, size)) return;
+// Draws the window; returns false once the launcher should close.
+bool Frame(const updater::Status& update) {
+  const ImGuiViewport* viewport = ImGui::GetMainViewport();
+  constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                      ImGuiWindowFlags_NoSavedSettings |
+                                      ImGuiWindowFlags_NoBringToFrontOnFocus;
+  const float art = kArtWidth * g_scale;
+  DrawArt(ImGui::GetBackgroundDrawList(), viewport->Pos, ImVec2(art, viewport->Size.y));
+  ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + art, viewport->Pos.y));
+  ImGui::SetNextWindowSize(ImVec2(viewport->Size.x - art, viewport->Size.y));
+  ImGui::Begin("launcher", nullptr, kFlags);
+  bool close = PollRoster();
+  if (g_page == Page::kHome) {
+    close = HomePage(update) || close;
+  } else {
+    SettingsPage();
   }
-  io.Fonts->AddFontDefault();
+  ImGui::End();
+  return !close;
 }
 
 }  // namespace
 
 int main(int, char**) {
+  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0");
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
     return 1;
   }
+  SDL_InitSubSystem(SDL_INIT_GAMEPAD);  // only adds controller navigation
   const char* base = SDL_GetBasePath();
-  g_dir = base ? fs::path(base) : fs::current_path();
-  g_exe = g_dir / "nhl3on3";
-  const char* recomp = std::getenv("RECOMPLAUNCHER");
-  g_recomp = recomp && *recomp;
-  const char* data = std::getenv("RECOMPLAUNCHER_DATA");
-  const fs::path data_dir = (data && *data) ? fs::path(data) : g_dir;
-  std::error_code data_ec;
-  fs::create_directories(data_dir, data_ec);
+  g_dir = base ? platform::Path(base).parent_path() : fs::current_path();
+  g_exe = g_dir / platform::kGameName;
+  g_recomp = !platform::Env("RECOMPLAUNCHER").empty();
+  const std::string data = platform::Env("RECOMPLAUNCHER_DATA");
+  const fs::path data_dir = data.empty() ? g_dir : platform::Path(data);
+  std::error_code ec;
+  fs::create_directories(data_dir, ec);
   g_config = data_dir / "nhl3on3.toml";
   g_args_path = data_dir / "nhl3on3_launcher_args.txt";
   g_roster_root = data_dir;
+  platform::PrepareFolder(g_dir);
   Load();
-  if (RosterInstalled()) {
-    g_roster_status = "Custom roster is installed.";
+  // For screenshots: NHL3ON3_LAUNCHER_PAGE=<tab name> opens that settings tab.
+  if (const std::string page = platform::Env("NHL3ON3_LAUNCHER_PAGE"); !page.empty()) {
+    g_page = Page::kSettings;
+    g_tab = page;
   }
 
-  float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
-  if (scale <= 0) scale = 1;
-
+  g_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+  if (g_scale <= 0) g_scale = 1;
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
-  ImGui::GetIO().IniFilename = nullptr;
-  ImGui::StyleColorsDark();
-  ImGuiStyle& style = ImGui::GetStyle();
-  style.ScaleAllSizes(scale);
-  style.FontScaleDpi = scale;
-  style.FrameRounding = 3 * scale;
-  style.WindowPadding = ImVec2(12 * scale, 10 * scale);
-  style.ItemSpacing = ImVec2(8 * scale, 8 * scale);
-  LoadFont(16);
+  ImGuiIO& io = ImGui::GetIO();
+  io.IniFilename = nullptr;
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+  if (!AddFont({"C:/Windows/Fonts/segoeui.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"})) {
+    io.Fonts->AddFontDefault();
+  }
+  g_title_font = AddFont({"C:/Windows/Fonts/seguibli.ttf", "C:/Windows/Fonts/segoeuib.ttf",
+                          "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+                          "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                          "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+                          "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                          "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                          "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+                          "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"});
+  if (!g_title_font) g_title_font = io.Fonts->Fonts[0];
+  ImGui::GetStyle().FontSizeBase = 18;
+  ApplyStyle();
 
   std::string error;
-  if (!launcher_window::Open("NHL 3 on 3 Arcade", int(490 * scale), int(510 * scale), error)) {
+  if (!launcher_window::Open("3 on 3 NHL Arcade", int(kWidth * g_scale), int(kHeight * g_scale), error)) {
     std::fprintf(stderr, "%s\n", error.c_str());
-    error = "The launcher couldn't start: " + error +
-            "\n\nYou can still edit nhl3on3.toml by hand and run nhl3on3 directly.";
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NHL 3 on 3 Arcade", error.c_str(), nullptr);
     launcher_window::Close();
     ImGui::DestroyContext();
+    // The game itself may still run (Direct3D 12 without a Vulkan driver).
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Close"},
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Start the game"}};
+    const std::string text = "The launcher window couldn't open: " + error +
+                             ".\n\nStart the game with the saved settings? They are in nhl3on3.toml.";
+    const SDL_MessageBoxData box = {SDL_MESSAGEBOX_ERROR, nullptr, "3 on 3 NHL Arcade", text.c_str(),
+                                    2, buttons, nullptr};
+    int pressed = 0;
+    if (SDL_ShowMessageBox(&box, &pressed) && pressed == 1) StartGame();
     SDL_Quit();
     return 1;
   }
-  SDL_Window* window = launcher_window::Get();
   if (!g_recomp) updater::Start(g_dir);
 
-  bool running = true;
-  while (running) {
+  bool relaunch = false;
+  for (bool running = true; running;) {
     SDL_Event event;
+    // Busy states redraw on their own; otherwise the window sleeps until used.
     SDL_WaitEventTimeout(nullptr, 100);
     while (SDL_PollEvent(&event)) {
       ImGui_ImplSDL3_ProcessEvent(&event);
@@ -794,21 +895,24 @@ int main(int, char**) {
         running = false;
       }
     }
+    const updater::Status update = updater::Get();
+    if (update.state == updater::State::kRestart) {
+      relaunch = true;
+      break;
+    }
     launcher_window::BeginFrame();
-    running = Frame(window) && running;
+    running = Frame(update) && running;
     launcher_window::EndFrame();
   }
+  Save(error);
 
-  updater::Shutdown();
+  updater::Shutdown();  // also stops a roster download
+  if (g_roster_thread.joinable()) g_roster_thread.join();
   launcher_window::Close();
   ImGui::DestroyContext();
   SDL_Quit();
-  if (g_relaunch) {
-    const fs::path launcher = g_dir / "nhl3on3-launcher";
-    if (chdir(g_dir.c_str()) == 0) {
-      execl(launcher.c_str(), launcher.c_str(), static_cast<char*>(nullptr));
-    }
-    std::fprintf(stderr, "Updated. Start %s again.\n", launcher.c_str());
+  if (relaunch && !platform::StartProgram(g_dir / platform::kLauncherName, "", error)) {
+    std::fprintf(stderr, "Updated. %s Start it again.\n", error.c_str());
     return 1;
   }
   return 0;

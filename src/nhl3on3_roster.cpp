@@ -44,6 +44,10 @@ using Bytes = std::vector<uint8_t>;
 constexpr const char* kMarkerName = "data0.nhl3on3";
 constexpr const char* kStateName = "data0.roster";
 constexpr int kTemplateId = 1082;
+// In the state file, so a change to what is applied reaches rosters applied before it.
+constexpr const char* kApplyVersion = "apply=2";
+// A head for the few stars whose own is not in the arcade game.
+constexpr int kSpareHead = 10032;
 // Height/weight and fields that travel with the type template (label + build).
 constexpr const char* kBody[] = {"PQgy", "WZNs", "jfuZ", "QDTK", "GDhI", "QBpy", "dhKk"};
 
@@ -1024,6 +1028,8 @@ std::string Fingerprint(const fs::path& roster_path, const std::vector<Player>& 
                         const std::string& marker) {
   std::string out = marker;
   out.push_back('\n');
+  out += kApplyVersion;
+  out.push_back('\n');
   out += "version=";
   out += ReadVersion(roster_path.parent_path());
   out.push_back('\n');
@@ -1266,7 +1272,6 @@ void Apply(const fs::path& game_dir, const fs::path& roster_path) {
       }
       players.SetNum(row, kShoots, side == "left" || side == "l" ? 0 : 1);
     }
-    players.SetNum(row, kFace, players.Num(row, kId));
     players.SetNum(row, kAsset, players.Num(row, kId));
     if (player.birth.size() >= 10) {
       players.SetNum(row, kYear, std::stoi(player.birth.substr(0, 4)) - 1900);
@@ -1275,6 +1280,20 @@ void Apply(const fs::path& game_dir, const fs::path& roster_path) {
     }
     if (!player.place.empty()) players.SetStr(row, kBirthplace, player.place);
     applied.push_back({player, row});
+  }
+
+  // The head model is not always the player's own id (Huselius, 395, has 10057). One that is not
+  // in the archive leaves the face without its texture, orange or red.
+  auto has_head = [&](int64_t id) {
+    return archive.Contains("rendering/player/head_" + std::to_string(id) + "_0_0_0_cm.rx2");
+  };
+  if (has_head(kSpareHead)) {
+    for (size_t row = 0; row < players.rows_.size(); ++row) {
+      if (stars.contains(players.Num(row, kId)) && !has_head(players.Num(row, kFace))) {
+        REXLOG_INFO("[roster] {} has no head {}, uses {}", players.Name(row), players.Num(row, kFace), kSpareHead);
+        players.SetNum(row, kFace, kSpareHead);
+      }
+    }
   }
 
   for (const auto& item : applied) {

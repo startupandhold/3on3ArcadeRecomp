@@ -860,7 +860,7 @@ def patch_stdcontrols(apt_bytes, const_bytes):
     return bytes(data), [], None
 
 
-# createcoop, the versus create-session screen, shows two rows. Its script has
+# createcoop, the versus create-session screen, shows three rows. Its script has
 # no spare strings, so trace texts (they only feed trace) are overwritten.
 CREATE_SESSION_POOL = 0xD9C
 CREATE_SESSION_STRINGS = (
@@ -873,10 +873,14 @@ CREATE_SESSION_STRINGS = (
     (", m_isRestoreShowing = ", " MINUTES"),
     ("[createcoop_custom.as::custom_RestorePersistentDefaults]: restoring defaults "
      "for gametype UNRANKED", "textColor"),
+    ("createcoop_custom::_initOptionToggle: toggleName = ", "WIN CONDITION"),
+    ("custom_ShowTeamSelector: m_bCreatingGame = ", "FIRST TO 5"),
+    ("custom_onSettingChanged: current gametype = ", "FIRST TO 10"),
+    ("createcoop_custom.as::  custom_SetGameType():: \tgame type = ", "3 PERIODS + OT"),
 )
 CREATE_SESSION_ROW_HEIGHT = 24
-# Session values (OSDK GS list) the screen sends; the client applies the last
-# two on every console (SessionSettings in src/nhl3on3_net.cpp).
+# Session values (OSDK GS list) the screen sends; the client applies all but
+# the speed on every console (SessionSettings in src/nhl3on3_net.cpp).
 GS_SPEED, GS_SCORE, GS_ITEMS, GS_PERIOD = 0, 1, 2, 3
 GAME_MODE_ARCADE = 6
 
@@ -888,10 +892,12 @@ def patch_create_session(apt_bytes, const_bytes):
     injuries, fighting, penalties, created plays, location, language, teams).
     This game defines data for none of the versus ones and uses none of them.
 
-    Patched: only PERIOD LENGTH (4 to 20 minutes) and RULES (items on or off)
-    are shown and can be selected. The others stay as hidden controls, because
-    the rest of the script reads them. The session is created with the values
-    of the arcade screen (speed 1, first to 10) plus the two rows'.
+    Patched: only PERIOD LENGTH (4 to 20 minutes), RULES (items on or off) and
+    WIN CONDITION (first to 5 or 10 goals, or 3 periods and overtime, sent as
+    score 0; on the injuries control) are shown and can be selected. The
+    others stay as hidden controls, because the rest of the script reads them.
+    The session is created with the arcade screen's speed (1) and the rows'
+    values.
     """
     data = bytearray(patch_online_text_color(apt_bytes, const_bytes)[0])
     consts = bytearray(const_bytes)
@@ -926,6 +932,8 @@ def patch_create_session(apt_bytes, const_bytes):
         ("callNamedFuncPop", "_initOptionToggle"),
         ("pushByte", row), ("pushConst", "tglRules"), ("pushByte", 2),
         ("callNamedFuncPop", "_initOptionToggle"),
+        ("pushByte", 2 * row), ("pushConst", "tglInjuries"), ("pushByte", 2),
+        ("callNamedFuncPop", "_initOptionToggle"),
     ]
 
     # _initOptionToggle(toggleName: 7, y below the first row: 3), for the
@@ -944,9 +952,9 @@ def patch_create_session(apt_bytes, const_bytes):
         ("pushRegister", 4), ("pushConst", "_y"),
         ("pushRegister", 6), ("getNamedMember", "tglGameType"), ("getNamedMember", "_y"),
         ("pushRegister", 3), ("add2",), ("setMember",),
+        ("pushRegister", 3), ("branchIfTrue", "rules"),
         # The flag last-pushed first, so it is pushed before the label.
         ("pushFalse",),
-        ("pushRegister", 3), ("branchIfTrue", "rules"),
         ("pushConst", "PERIOD LENGTH"), ("pushByte", 2), ("pushRegister", 4),
         ("pushConst", "setLabel"), ("callMethodPop",),
         ("pushByte", 4), ("storeRegister", 2), ("pop",),
@@ -958,13 +966,26 @@ def patch_create_session(apt_bytes, const_bytes):
         ("pushRegister", 2), ("pushByte", 21), ("less2",), ("branchIfTrue", "minutes"),
         *lobby_call([("pushShort", 180)]), ("toNumber",),
         ("jump", "value"),
+        # Each branch leaves setLabel's arguments below setData's, and the
+        # first value in register 2.
         ("label", "rules"),
-        ("pushConst", "RULES"), ("pushByte", 2), ("pushRegister", 4),
-        ("pushConst", "setLabel"), ("callMethodPop",),
+        ("pushRegister", 3), ("pushByte", row), ("equals2",), ("not",), ("branchIfTrue", "win"),
+        ("pushOne",), ("storeRegister", 2), ("pop",),
+        ("pushFalse",), ("pushConst", "RULES"),
         ("pushZero",), ("pushOne",), ("pushByte", 2), ("initArray",),
         ("pushConst", "ITEMS OFF"), ("pushConst", "ITEMS ON"), ("pushByte", 2), ("initArray",),
+        ("jump", "choices"),
+        ("label", "win"),
+        ("pushByte", 10), ("storeRegister", 2), ("pop",),
+        ("pushFalse",), ("pushConst", "WIN CONDITION"),
+        ("pushZero",), ("pushByte", 10), ("pushByte", 5), ("pushByte", 3), ("initArray",),
+        ("pushConst", "3 PERIODS + OT"), ("pushConst", "FIRST TO 10"), ("pushConst", "FIRST TO 5"),
+        ("pushByte", 3), ("initArray",),
+        ("label", "choices"),
         ("pushByte", 2), ("pushRegister", 4), ("callNamedMethodPop", "setData"),
-        ("pushOne",),
+        ("pushByte", 2), ("pushRegister", 4),
+        ("pushConst", "setLabel"), ("callMethodPop",),
+        ("pushRegister", 2),
         ("label", "value"),
         ("pushOne",), ("pushRegister", 4), ("callNamedMethodPop", "setValue"),
         ("pushRegister", 4), ("getNamedMember", "txtLabel"), ("pushConst", "textColor"), dark,
@@ -988,7 +1009,7 @@ def patch_create_session(apt_bytes, const_bytes):
                 ("pushConst", "getValue"), ("callMethod",)]
 
     criteria = []
-    for value, index in (([("pushOne",)], GS_SPEED), ([("pushByte", 10)], GS_SCORE),
+    for value, index in (([("pushOne",)], GS_SPEED), (value_of("tglInjuries"), GS_SCORE),
                          (value_of("tglRules"), GS_ITEMS),
                          (value_of("tglPeriodLength"), GS_PERIOD)):
         criteria += value + [("pushByte", index), ("pushByte", 2),

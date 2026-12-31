@@ -9,7 +9,7 @@ namespace nhl3on3 {
 // Version of the online protocol (server/PROTOCOL_V2.md), sent in tunnel
 // hellos and keepalives and in the lobby's TRF. Bump it whenever gameplay
 // determinism or a wire format changes.
-constexpr uint32_t kNetProtocolVersion = 3;
+constexpr uint32_t kNetProtocolVersion = 4;
 
 }  // namespace nhl3on3
 
@@ -38,6 +38,17 @@ bool CarriesMessages(uint32_t dist);
 // The dist object `dist` is being destroyed: stops relaying it, so a later
 // match never pumps the old relay or receives its leftover messages.
 void OnDistDestroyed(uint32_t dist);
+
+// Whether a match relayed by the server is on.
+bool TunnelMatch();
+
+// Whether the match goes on whatever happens to the game's own links to the
+// other consoles: the server relays it, was heard in the last minute, and
+// someone else is still in it.
+bool KeepsMatch();
+
+// Consoles that left the relayed match for good.
+int GoneConsoles();
 
 // Whether the relay carries `dist`'s input.
 bool Carries(uint32_t dist);

@@ -4,10 +4,9 @@
 #include <string>
 
 // Updates the launcher's folder (the game and the launcher) from the latest
-// GitHub release, like nhl3on3_launcher.ps1 does on Windows. Release folders
-// carry version.txt (scripts/package_release.sh); a folder without it (a
-// build folder) never updates. The work runs on a thread and uses curl, tar
-// and sha256sum, so the launcher links nothing new.
+// GitHub release. Release folders carry version.txt
+// (scripts/package_release.sh); a folder without it (a build folder) never
+// updates. The work runs on a thread.
 namespace updater {
 
 enum class State {

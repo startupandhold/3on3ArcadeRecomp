@@ -10,7 +10,7 @@ kept in this folder.
    game\PUT_GAME_FILES_HERE.txt. The package is unpacked automatically the
    first time you play.
 
-2. Start "NHL3on3 Launcher.bat". Pick your settings (display, graphics,
+2. Start "NHL3on3 Launcher.exe". Pick your settings (display, graphics,
    online gamertag) and press Play. Play with custom roster is on by
    default. The settings are saved to nhl3on3.toml. You can also run
    nhl3on3.exe directly, which uses the saved settings.
@@ -32,7 +32,7 @@ In game: F11 or Alt+Enter toggles fullscreen.
 
 Folder contents:
   nhl3on3.exe                  the game
-  NHL3on3 Launcher.bat         settings launcher (runs nhl3on3_launcher.ps1)
+  NHL3on3 Launcher.exe         settings launcher
   rex*.dll, SDL3.dll           ReXGlue runtime, GPU plugins and SDL3
   openxr_loader.dll            OpenXR loader, used when VR is on
   recomplauncher.json          RecompLauncher setup

@@ -47,9 +47,12 @@ set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_remote_pad.cpp
     src/xam_input_lock.cpp
     src/nhl3on3_dist_trace.cpp
+    src/nhl3on3_lobby_link.cpp
     src/nhl3on3_lockstep_relay.cpp
+    src/nhl3on3_match_link.cpp
     src/nhl3on3_team_lobby.cpp
     src/nhl3on3_audio.cpp
+    src/nhl3on3_camera.cpp
     src/nhl3on3_display.cpp
     src/nhl3on3_gpu_pending.cpp
     src/nhl3on3_d3d_spike.cpp
@@ -60,6 +63,7 @@ set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_chat_keyboard.cpp
     src/nhl3on3_vr.cpp
     src/nhl3on3_net.cpp
+    src/nhl3on3_win_condition.cpp
 )
 
 # Not yet ported to the 0.14 SDK; see the migration notes in the README.
@@ -163,17 +167,6 @@ if(WIN32)
         VERBATIM)
 endif()
 
-# Settings launcher (writes nhl3on3.toml, which the game loads at startup):
-# a PowerShell script on Windows, an SDL3 + Dear ImGui program elsewhere.
-if(WIN32)
-    add_custom_command(TARGET nhl3on3 POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/launcher/nhl3on3_launcher.ps1"
-            "${CMAKE_CURRENT_SOURCE_DIR}/launcher/NHL3on3 Launcher.bat"
-            $<TARGET_FILE_DIR:nhl3on3>
-        VERBATIM)
-endif()
-
 # The window that asks for the online username, on every system: SDL3 (a shared
 # library in the 0.14 SDK, staged beside the game) + Dear ImGui.
 find_package(SDL3 CONFIG REQUIRED)
@@ -201,21 +194,33 @@ set_target_properties(nhl3on3-username PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:nhl3on3>)
 add_dependencies(nhl3on3 nhl3on3-username)
 
-if(NOT WIN32)
-    add_executable(nhl3on3-launcher
-        launcher/nhl3on3_launcher.cpp
-        launcher/nhl3on3_launcher_window.cpp
-        launcher/nhl3on3_updater.cpp
-        ${NHL3ON3_IMGUI}/imgui.cpp
-        ${NHL3ON3_IMGUI}/imgui_draw.cpp
-        ${NHL3ON3_IMGUI}/imgui_tables.cpp
-        ${NHL3ON3_IMGUI}/imgui_widgets.cpp
-        ${NHL3ON3_IMGUI}/backends/imgui_impl_sdl3.cpp
-        ${NHL3ON3_IMGUI}/backends/imgui_impl_vulkan.cpp)
-    target_include_directories(nhl3on3-launcher BEFORE PRIVATE
-        ${NHL3ON3_IMGUI} ${NHL3ON3_IMGUI}/backends
-        "${CMAKE_CURRENT_SOURCE_DIR}/launcher/thirdparty/vulkan-headers")
-    target_compile_definitions(nhl3on3-launcher PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
+# Settings launcher (writes nhl3on3.toml, which the game loads at startup).
+add_executable(nhl3on3-launcher
+    launcher/nhl3on3_launcher.cpp
+    launcher/nhl3on3_launcher_window.cpp
+    launcher/nhl3on3_updater.cpp
+    ${NHL3ON3_IMGUI}/imgui.cpp
+    ${NHL3ON3_IMGUI}/imgui_draw.cpp
+    ${NHL3ON3_IMGUI}/imgui_tables.cpp
+    ${NHL3ON3_IMGUI}/imgui_widgets.cpp
+    ${NHL3ON3_IMGUI}/backends/imgui_impl_sdl3.cpp
+    ${NHL3ON3_IMGUI}/backends/imgui_impl_vulkan.cpp)
+target_include_directories(nhl3on3-launcher BEFORE PRIVATE
+    ${NHL3ON3_IMGUI} ${NHL3ON3_IMGUI}/backends
+    "${CMAKE_CURRENT_SOURCE_DIR}/launcher/thirdparty/vulkan-headers")
+target_compile_definitions(nhl3on3-launcher PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
+set_target_properties(nhl3on3-launcher PROPERTIES
+    WIN32_EXECUTABLE ON
+    RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:nhl3on3>)
+if(WIN32)
+    enable_language(RC)
+    target_sources(nhl3on3-launcher PRIVATE
+        launcher/nhl3on3_launcher_platform_win.cpp
+        launcher/nhl3on3_launcher.rc)
+    set_target_properties(nhl3on3-launcher PROPERTIES OUTPUT_NAME "NHL3on3 Launcher")
+    target_link_libraries(nhl3on3-launcher PRIVATE SDL3::SDL3 winhttp bcrypt)
+else()
+    target_sources(nhl3on3-launcher PRIVATE launcher/nhl3on3_launcher_platform_posix.cpp)
     find_package(Threads REQUIRED)
     if(TARGET SDL3::SDL3-static)
         target_link_libraries(nhl3on3-launcher PRIVATE SDL3::SDL3-static Threads::Threads)
@@ -230,7 +235,5 @@ if(NOT WIN32)
             BUILD_RPATH "$ORIGIN"
             INSTALL_RPATH "$ORIGIN")
     endif()
-    set_target_properties(nhl3on3-launcher PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:nhl3on3>)
-    add_dependencies(nhl3on3 nhl3on3-launcher)
 endif()
+add_dependencies(nhl3on3 nhl3on3-launcher)
