@@ -1344,9 +1344,12 @@ std::string LobbySummary(std::string_view body) {
 // The options the host chose on CREATE SESSION, from the game's PARAMS: its GS
 // list holds the session values the screen set, in hexadecimal by index
 // (custom_CreateCriteria, tools/ui_mod.py). Quick matches leave them empty.
-std::map<uint32_t, int32_t> SessionSettings(std::string_view params) {
+std::map<uint32_t, int32_t> SessionSettings(std::string_view params, uint32_t& items) {
   constexpr size_t kScoreIndex = 1, kItemsIndex = 2, kPeriodIndex = 3;
+  // The items value: 0 is none, else this flag and a bit for each item.
+  constexpr int32_t kItemList = 1 << nhl3on3::kItemCount;
   std::map<uint32_t, int32_t> out;
+  items = nhl3on3::kAllItems;
   params = params.substr(0, params.find('\n'));
   const size_t at = params.find("GS%3d");
   if (at == std::string_view::npos) {
@@ -1370,7 +1373,10 @@ std::map<uint32_t, int32_t> SessionSettings(std::string_view params) {
   // Only this screen sets a period length. A zero is sent as an empty field.
   if (values[kPeriodIndex] >= 4 && values[kPeriodIndex] <= 20) {
     out[nhl3on3::kPeriodLengthSetting] = values[kPeriodIndex];
-    out[nhl3on3::kPowerUpsSetting] = values[kItemsIndex] > 0;
+    if (values[kItemsIndex] > 0 && (values[kItemsIndex] & kItemList)) {
+      items = uint32_t(values[kItemsIndex]) & nhl3on3::kAllItems;
+    }
+    out[nhl3on3::kPowerUpsSetting] = values[kItemsIndex] > 0 && items != 0;
     // Zero, so an empty field, is the screen's "3 PERIODS + OT".
     const int32_t score = values[kScoreIndex];
     out[nhl3on3::kScoreToWinSetting] = score > 0 ? score : nhl3on3::kNoScoreToWin;
@@ -1490,7 +1496,9 @@ void NoteLobbyRecv(const uint8_t* base, uint32_t buffer, uint32_t received) {
       }
     }
     if (const size_t at = body.find("\nPARAMS="); at != std::string::npos) {
-      nhl3on3::SetSessionSettings(SessionSettings(std::string_view(body).substr(at + 8)));
+      uint32_t items;
+      const auto settings = SessionSettings(std::string_view(body).substr(at + 8), items);
+      nhl3on3::SetSessionSettings(settings, items);
     }
     return;
   }

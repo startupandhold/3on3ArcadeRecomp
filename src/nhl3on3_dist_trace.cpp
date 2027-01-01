@@ -129,9 +129,9 @@ REX_HOOK_RAW(sub_82519D08) {
   }
   const uint32_t mode = ctx.r5.u32;
   nhl3on3::ApplyMatchSettings(ctx, base);
-  REXLOG_INFO("[settings] match starts with period length {}, items {}, score to win {}",
+  REXLOG_INFO("[settings] match starts with period length {}, items {} ({:02X}), score to win {}",
               nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPeriodLengthSetting, -1),
-              nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPowerUpsSetting, -1),
+              nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPowerUpsSetting, -1), nhl3on3::SessionItems(),
               nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kScoreToWinSetting, -1));
   const uint32_t existing = slot ? Load32(base, slot) : 0;
   __imp__sub_82519D08(ctx, base);

@@ -65,6 +65,10 @@ POSITION, NUMBER, SHOOTS = "aljv", "tRVs", "pkRG"  # SHOOTS: 0 left, 1 right
 BIRTH_YEAR, BIRTH_MONTH, BIRTH_DAY = "dnFq", "pLKJ", "iwsK"  # year - 1900
 # Height/weight and the fields that travel with type templates (label + build).
 BODY = ("PQgy", "WZNs", "jfuZ", "QDTK", "GDhI", "QBpy", "dhKk")
+# A skater's type is its build: these two fields hold one of three pairs, which
+# agree with the type the game shows for every skater it shipped with.
+BUILD = ("WZNs", "QBpy")
+BUILDS = {"all_around": (50, 20), "fast": (0, 0), "strong": (130, 42)}
 SKATER_RATINGS, GOALIE_RATINGS = ("yvSd", "ajmx"), ("yuHm",)
 PORTRAIT_IDS = range(0, 4000)  # the p0_4000 folder
 
@@ -386,6 +390,11 @@ def apply_players(players, roster, has_portrait, log):
         if template is not None:
             players.copy_ratings(template, row)
             players.copy_body(template, row)
+        # The template's ratings are right for the type but its build may not be
+        # (Iginla and Green are all-around builds).
+        if position != 4:
+            for field, value in zip(BUILD, BUILDS[player["type"]]):
+                players.set(row, field, value)
 
         p = players.rows[row]
         if p[NHL_TEAM] != team + 1:

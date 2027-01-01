@@ -9,7 +9,7 @@ namespace nhl3on3 {
 // Version of the online protocol (server/PROTOCOL_V2.md), sent in tunnel
 // hellos and keepalives and in the lobby's TRF. Bump it whenever gameplay
 // determinism or a wire format changes.
-constexpr uint32_t kNetProtocolVersion = 4;
+constexpr uint32_t kNetProtocolVersion = 5;
 
 }  // namespace nhl3on3
 

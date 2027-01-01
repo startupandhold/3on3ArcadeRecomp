@@ -1,4 +1,4 @@
-# Online protocol changes since v1 (v2 to v4)
+# Online protocol changes since v1 (v2 to v5)
 
 Every addition is an optional trailing field, so v1 clients and servers keep
 working against v2 peers. All values are little-endian.
@@ -82,6 +82,13 @@ Used only while every console still in the match speaks version 4.
 - The client compares the game's own sync records by their number. The game
   compares the n-th record of each player, so an input discarded by a fill
   looked like a desync and ended the match.
+
+### Version 5
+
+Nothing new on the tunnel. The session's items setting (in the game's
+parameters, which the server passes on) is 0 for none, or 256 plus a bit for
+each item that can appear, and custom roster players get the build of their
+type. Both desync against version 4.
 
 ## Lobby
 

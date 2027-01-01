@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <rex/platform/file.h>
+#include <rex/ppc/hook.h>
 #include <rex/logging/log_category.h>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -45,11 +46,38 @@ constexpr const char* kMarkerName = "data0.nhl3on3";
 constexpr const char* kStateName = "data0.roster";
 constexpr int kTemplateId = 1082;
 // In the state file, so a change to what is applied reaches rosters applied before it.
-constexpr const char* kApplyVersion = "apply=2";
+constexpr const char* kApplyVersion = "apply=3";
 // A head for the few stars whose own is not in the arcade game.
 constexpr int kSpareHead = 10032;
 // Height/weight and fields that travel with the type template (label + build).
 constexpr const char* kBody[] = {"PQgy", "WZNs", "jfuZ", "QDTK", "GDhI", "QBpy", "dhKk"};
+
+// A star's type is its build: these two fields hold one of three pairs, and
+// they agree with the type the game shows for every skater it shipped with.
+struct Build {
+  const char* type;
+  int weight, size;
+};
+constexpr const char* kBuildWeight = "WZNs";
+constexpr const char* kBuildSize = "QBpy";
+constexpr Build kBuilds[] = {{"all_around", 50, 20}, {"fast", 0, 0}, {"strong", 130, 42}};
+
+// The 40 star slots: the id the menus know a slot by, and its kId.
+struct StarSlot {
+  uint32_t menu_id;
+  int star_id;
+};
+constexpr StarSlot kStarSlots[] = {
+    {221, 20}, {244, 33}, {370, 103}, {387, 113}, {453, 151}, {3921, 2090}, {2980, 1082},
+    {539, 201}, {573, 220}, {725, 289}, {20, 1305}, {883, 353}, {953, 382}, {982, 395},
+    {994, 398}, {3917, 2086}, {1181, 453}, {2661, 3624}, {1220, 467}, {1224, 468}, {1327, 513},
+    {3930, 2099}, {40, 1325}, {1576, 628}, {2992, 1083}, {3002, 1086}, {1864, 759}, {1948, 803},
+    {1992, 823}, {2162, 904}, {2172, 908}, {2282, 963}, {3918, 2087}, {3010, 1084}, {3134, 1176},
+    {2516, 1070}, {394, 119}, {566, 218}, {3150, 1190}, {1420, 547},
+};
+// What the menus call each slot: an index into kBuilds, or -1 to leave it.
+int g_slot_types[std::size(kStarSlots)];
+bool g_slot_types_known = false;
 
 std::string g_online_id = "stock";
 
@@ -1054,7 +1082,9 @@ std::string Fingerprint(const fs::path& roster_path, const std::vector<Player>& 
 std::string OnlineIdFrom(const fs::path& roster_path, const std::vector<Player>& players,
                          bool applied) {
   if (!applied) return "stock";
-  std::string out = "version=";
+  // Builds that apply a pack differently play differently, so they must not meet.
+  std::string out = kApplyVersion;
+  out += "\nversion=";
   out += ReadVersion(roster_path.parent_path());
   out.push_back('\n');
   std::error_code ec;
@@ -1244,6 +1274,15 @@ void Apply(const fs::path& game_dir, const fs::path& roster_path) {
       players.CopyRatings(*source, row);
       players.CopyBody(*source, row);
     }
+    // The template's ratings are right for the type but its build may not be
+    // (Iginla and Green are all-around builds).
+    if (position != 4) {
+      for (const Build& build : kBuilds) {
+        if (player.type != build.type) continue;
+        players.SetNum(row, kBuildWeight, build.weight);
+        players.SetNum(row, kBuildSize, build.size);
+      }
+    }
     if (players.Num(row, kNhl) != team + 1) {
       std::optional<size_t> worst;
       for (size_t r = 0; r < players.rows_.size(); ++r) {
@@ -1366,9 +1405,32 @@ void RestoreStock(const fs::path& game_dir) {
   REXLOG_INFO("[roster] restored the stock arcade roster");
 }
 
-}  // namespace
+// The menus' own type table belongs to the players the game shipped with, so
+// take the types from the database the game is about to load.
+void ReadSlotTypes(const fs::path& game_dir) {
+  g_slot_types_known = false;
+  auto bytes = ReadFile(game_dir / "db" / "nhlng.db");
+  if (!bytes) return;
+  try {
+    Database db(std::move(*bytes));
+    Players players(db);
+    std::fill(std::begin(g_slot_types), std::end(g_slot_types), -1);
+    for (size_t row = 0; row < players.rows_.size(); ++row) {
+      if (players.Num(row, kNhl) == 0 || players.Num(row, kPos) == 4) continue;
+      for (size_t slot = 0; slot < std::size(kStarSlots); ++slot) {
+        if (players.Num(row, kId) != kStarSlots[slot].star_id) continue;
+        for (size_t i = 0; i < std::size(kBuilds); ++i) {
+          if (players.Num(row, kBuildWeight) == kBuilds[i].weight) g_slot_types[slot] = int(i);
+        }
+      }
+    }
+    g_slot_types_known = true;
+  } catch (const std::exception& error) {
+    REXLOG_WARN("[roster] player types not read: {}", error.what());
+  }
+}
 
-void ApplyRoster(const fs::path& game_dir) {
+void ApplyFiles(const fs::path& game_dir) {
   g_online_id = "stock";
   std::error_code ec;
   if (NHL3_CFG(custom_roster)) {
@@ -1399,6 +1461,28 @@ void ApplyRoster(const fs::path& game_dir) {
   }
 }
 
+}  // namespace
+
+void ApplyRoster(const fs::path& game_dir) {
+  ApplyFiles(game_dir);
+  if (!game_dir.empty()) ReadSlotTypes(game_dir);
+}
+
+int StarSlotType(uint32_t menu_id) {
+  if (!g_slot_types_known) return -1;
+  for (size_t slot = 0; slot < std::size(kStarSlots); ++slot) {
+    if (kStarSlots[slot].menu_id == menu_id) return g_slot_types[slot];
+  }
+  return -1;
+}
+
 std::string RosterOnlineId() { return g_online_id; }
 
 }  // namespace nhl3on3
+
+// Menus: the type of the player in star slot `id`, where the game has just
+// looked it up in its fixed table (0 all around, 1 fast, 2 strong, 3 goalie).
+void Nhl3on3PlayerTypeHook(PPCRegister& id, PPCRegister& type) {
+  if (const int known = nhl3on3::StarSlotType(id.u32); known >= 0) type.u64 = uint32_t(known);
+}
+void Nhl3on3PlayerCardTypeHook(PPCRegister& id, PPCRegister& type) { Nhl3on3PlayerTypeHook(id, type); }

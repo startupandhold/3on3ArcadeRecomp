@@ -294,3 +294,18 @@ registers = ["r31"]
 name = "Nhl3on3LobbyLognHook"
 address = 0x8278B06C
 registers = ["r31"]
+
+# Player types: the menus look a star's type up by slot id in a fixed table
+# (0x82080190), which still describes the players the game shipped with. The
+# hooks replace the result with the type of whoever the roster put there:
+# sub_82592098 (lineups) has the id in r6 and the type in r8, sub_825943F0
+# (player card) in r7 and r30.
+[[midasm_hook]]
+name = "Nhl3on3PlayerTypeHook"
+address = 0x825922C8
+registers = ["r6", "r8"]
+
+[[midasm_hook]]
+name = "Nhl3on3PlayerCardTypeHook"
+address = 0x82594994
+registers = ["r7", "r30"]

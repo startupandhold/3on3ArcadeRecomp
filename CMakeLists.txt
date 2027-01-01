@@ -64,6 +64,8 @@ set(NHL3ON3_HOST_SOURCES
     src/nhl3on3_vr.cpp
     src/nhl3on3_net.cpp
     src/nhl3on3_win_condition.cpp
+    src/nhl3on3_items.cpp
+    src/nhl3on3_window_keys.cpp
 )
 
 # Not yet ported to the 0.14 SDK; see the migration notes in the README.

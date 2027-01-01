@@ -1,4 +1,4 @@
-// Two faults of the stock match cameras that show more on a PC.
+// Three faults of the stock match cameras that show more on a PC.
 //
 // 1. Players lost parts at the edge of the picture, mostly heads at the top.
 //    BipedMeshCuller (sub_826F00F8) hides each mesh of a player whose sphere
@@ -13,10 +13,16 @@
 //    but 4% of the time at 144 fps, 10% at 360 and all of it at very high rates.
 //    The spring also trails by a distance that grows with the speed of the play,
 //    up to 7 m with super speed, which leaves the skater at the edge.
+//
+// 3. Seats and crowd vanished from the stands. CrowdCullingJob (sub_82717658)
+//    tests them against planes that sub_82717380 makes from the camera's
+//    position and angles, again a copy from before the turn of the view. The
+//    planes are made here from the camera the frame is drawn with.
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 #include <rex/logging/log_category.h>
 #include <rex/ppc/hook.h>
@@ -105,6 +111,88 @@ REX_HOOK_RAW(sub_826F00F8) {
   }
   Store32(base, culler + 124, entries);
   ctx.r1.u64 = stack;
+}
+
+namespace {
+
+constexpr uint32_t kRenderer = 0x831850F4;     // pointer to the renderer
+constexpr uint32_t kRendererCamera = 20;       // pointer to the camera being drawn with
+constexpr uint32_t kCameraWindow = 92;         // f32 half width and height of the view at distance 1
+constexpr uint32_t kCameraNear = 112;          // f32
+// Where the culling job finds its planes (xyz normal, w distance; inside is positive).
+constexpr uint32_t kCrowdSides[4] = {0x83197500, 0x83197520, 0x83197450, 0x83197510};
+constexpr uint32_t kCrowdNear = 0x83197440;
+constexpr uint32_t kCrowdJobPosition = 80;     // in the job's parameters, for the level of detail
+
+std::mutex g_crowd_mutex;
+float g_crowd_position[3];
+bool g_crowd_known = false;
+
+void StorePlane(uint8_t* base, uint32_t at, const float normal[3], const float position[3], float offset) {
+  const float length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+  float distance = -offset;
+  for (uint32_t i = 0; i < 3; ++i) {
+    const float n = normal[i] / length;
+    StoreFloat(base, at + i * 4, n);
+    distance -= n * position[i];
+  }
+  StoreFloat(base, at + 12, distance);
+}
+
+}  // namespace
+
+// Makes the planes the seats and the crowd are culled with.
+REX_EXTERN(__imp__sub_82717380);
+REX_HOOK_RAW(sub_82717380) {
+  __imp__sub_82717380(ctx, base);
+  const uint32_t renderer = Load32(base, kRenderer);
+  const uint32_t camera = renderer ? Load32(base, renderer + kRendererCamera) : 0;
+  std::lock_guard lock(g_crowd_mutex);
+  g_crowd_known = false;
+  if (!camera) {
+    return;
+  }
+  float rows[4][3];  // right, up, ahead, position
+  for (uint32_t r = 0; r < 4; ++r) {
+    for (uint32_t i = 0; i < 3; ++i) {
+      rows[r][i] = LoadFloat(base, camera + r * 16 + i * 4);
+    }
+  }
+  const float window[2] = {LoadFloat(base, camera + kCameraWindow), LoadFloat(base, camera + kCameraWindow + 4)};
+  const float near_clip = LoadFloat(base, camera + kCameraNear);
+  for (uint32_t r = 0; r < 3; ++r) {
+    const float square = rows[r][0] * rows[r][0] + rows[r][1] * rows[r][1] + rows[r][2] * rows[r][2];
+    if (!(square > 0.9f && square < 1.1f)) {
+      return;
+    }
+  }
+  if (!(window[0] > 0.0f && window[1] > 0.0f && near_clip >= 0.0f)) {
+    return;
+  }
+  for (uint32_t side = 0; side < 4; ++side) {
+    const float* across = rows[side / 2];
+    const float sign = side % 2 ? 1.0f : -1.0f;
+    float normal[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+      normal[i] = rows[2][i] * window[side / 2] + across[i] * sign;
+    }
+    StorePlane(base, kCrowdSides[side], normal, rows[3], 0.0f);
+  }
+  StorePlane(base, kCrowdNear, rows[2], rows[3], near_clip);
+  std::memcpy(g_crowd_position, rows[3], sizeof(g_crowd_position));
+  g_crowd_known = true;
+}
+
+// r3 = the job's own parameters.
+REX_EXTERN(__imp__sub_82717658);
+REX_HOOK_RAW(sub_82717658) {
+  {
+    std::lock_guard lock(g_crowd_mutex);
+    for (uint32_t i = 0; i < 3 && g_crowd_known; ++i) {
+      StoreFloat(base, ctx.r3.u32 + kCrowdJobPosition + i * 4, g_crowd_position[i]);
+    }
+  }
+  __imp__sub_82717658(ctx, base);
 }
 
 // r3 = value, r4 = its speed, f1 = target, f2 = damping, f3 = stiffness,

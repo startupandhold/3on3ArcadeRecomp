@@ -35,9 +35,19 @@ inline constexpr uint32_t kPeriodLengthSetting = 10, kScoreToWinSetting = 26,
 // then overtime). The game takes 0 as already reached.
 inline constexpr int32_t kNoScoreToWin = 99;
 
-// What the online session's host chose (setting id -> value), used on top of
-// the defaults until the session is left. Every console gets the same ones.
-void SetSessionSettings(const std::map<uint32_t, int32_t>& settings);
+// The items that can appear on the ice: bit n is item n + 1 of the game.
+inline constexpr uint32_t kItemCount = 8, kAllItems = (1u << kItemCount) - 1;
+inline constexpr const char* kItemNames[kItemCount] = {
+    "SHRINK GOALIE", "SUPER SHOT", "FREEZE", "BIG PLAYER",
+    "SUPER SPEED", "DOUBLE SCORE", "BANANA PEEL", "BIG GOALIE"};
+
+// What the online session's host chose (setting id -> value, and the items
+// that are on), used on top of the defaults until the session is left. Every
+// console gets the same ones.
+void SetSessionSettings(const std::map<uint32_t, int32_t>& settings, uint32_t items);
+
+// The items that are on; all of them outside such a session.
+uint32_t SessionItems();
 
 // The value the game itself has for a setting now, or `fallback` before the
 // front end has made its settings. Guest threads.

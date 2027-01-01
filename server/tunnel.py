@@ -44,7 +44,7 @@ from collections import deque
 
 log = logging.getLogger("tunnel")
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 TUNNEL_MAGIC = 0x3154484E  # "NHT1"
 K_HELLO, K_WELCOME, K_KEEPALIVE, K_DATA, K_RELAY, K_KEEPALIVE_ACK, K_SCREEN = 1, 2, 3, 4, 5, 6, 7
 HEADER = struct.Struct("<IB3x")

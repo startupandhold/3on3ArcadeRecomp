@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -28,10 +29,17 @@
 #include <vector>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_sdl3.h"
 #include "nhl3on3_launcher_platform.h"
 #include "nhl3on3_launcher_window.h"
 #include "nhl3on3_updater.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#include "../thirdparty/stb_image.h"
 
 namespace fs = std::filesystem;
 
@@ -459,7 +467,25 @@ bool ColorButton(const char* label, ImVec2 size, ImU32 color, ImU32 hover) {
   return pressed;
 }
 
-// The left side: a rink seen from above, its end glowing under the title.
+// docs/media/nhl3on3-logo.png: icon.svg without its background.
+constexpr unsigned char kLogoPng[] = {
+#embed "../docs/media/nhl3on3-logo.png"
+};
+ImTextureData g_logo;
+
+// ImGui's renderer uploads it with the font's texture.
+void LoadLogo() {
+  int width = 0, height = 0, channels = 0;
+  stbi_uc* pixels = stbi_load_from_memory(kLogoPng, int(sizeof(kLogoPng)), &width, &height, &channels, 4);
+  if (!pixels) return;
+  g_logo.Create(ImTextureFormat_RGBA32, width, height);
+  std::memcpy(g_logo.GetPixels(), pixels, size_t(width) * size_t(height) * 4);
+  stbi_image_free(pixels);
+  g_logo.SetStatus(ImTextureStatus_WantCreate);
+  ImGui::RegisterUserTexture(&g_logo);
+}
+
+// The left side: a rink seen from above, its end glowing under the logo.
 void DrawArt(ImDrawList* draw, ImVec2 origin, ImVec2 size) {
   const float s = g_scale;
   const auto at = [&](float x, float y) { return ImVec2(origin.x + x * s, origin.y + y * s); };
@@ -493,22 +519,11 @@ void DrawArt(ImDrawList* draw, ImVec2 origin, ImVec2 size) {
   draw->AddRectFilled(at(42, 96), at(358, 104), red);
   draw->AddCircle(at(200, 100), 56 * s, blue, 48, 2 * s);
 
-  // Title, on a dark band so the markings don't cross it.
-  draw->AddRectFilledMultiColor(at(0, 120), at(400, 200), Rgb(8, 16, 30, 0), Rgb(8, 16, 30, 0),
-                                Rgb(8, 16, 30, 215), Rgb(8, 16, 30, 215));
-  draw->AddRectFilled(at(0, 200), at(400, 268), Rgb(8, 16, 30, 215));
-  draw->AddRectFilledMultiColor(at(0, 268), at(400, 330), Rgb(8, 16, 30, 215), Rgb(8, 16, 30, 215),
-                                Rgb(8, 16, 30, 0), Rgb(8, 16, 30, 0));
-  const auto centered = [&](const char* text, float y, float px, ImU32 color) {
-    ImGui::PushFont(g_title_font, px);
-    const ImVec2 extent = ImGui::CalcTextSize(text);
-    const ImVec2 pos(origin.x + (size.x - extent.x) / 2, origin.y + y * s);
-    draw->AddText(ImVec2(pos.x + 2 * s, pos.y + 3 * s), Rgb(0, 0, 0, 160), text);
-    draw->AddText(pos, color, text);
-    ImGui::PopFont();
-  };
-  centered("3 ON 3", 164, 70, kText);
-  centered("NHL ARCADE", 240, 30, kIce);
+  if (g_logo.Status != ImTextureStatus_Destroyed && g_logo.Width > 0) {
+    constexpr float kLogoWidth = 352, kLogoCentre = 236;
+    const float half = kLogoWidth / 2, tall = half * float(g_logo.Height) / float(g_logo.Width);
+    draw->AddImage(g_logo.GetTexRef(), at(198 - half, kLogoCentre - tall), at(198 + half, kLogoCentre + tall));
+  }
   // Rink stripes along the right edge: blue, red, blue.
   const float third = size.y / 3, x = end.x - 4 * s;
   draw->AddRectFilled(ImVec2(x, origin.y), end, kBlue);
@@ -882,6 +897,7 @@ int main(int, char**) {
     SDL_Quit();
     return 1;
   }
+  LoadLogo();
   if (!g_recomp) updater::Start(g_dir);
 
   bool relaunch = false;

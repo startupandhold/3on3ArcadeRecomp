@@ -860,7 +860,7 @@ def patch_stdcontrols(apt_bytes, const_bytes):
     return bytes(data), [], None
 
 
-# createcoop, the versus create-session screen, shows three rows. Its script has
+# createcoop, the versus create-session screen, shows our own rows. Its script has
 # no spare strings, so trace texts (they only feed trace) are overwritten.
 CREATE_SESSION_POOL = 0xD9C
 CREATE_SESSION_STRINGS = (
@@ -877,8 +877,19 @@ CREATE_SESSION_STRINGS = (
     ("custom_ShowTeamSelector: m_bCreatingGame = ", "FIRST TO 5"),
     ("custom_onSettingChanged: current gametype = ", "FIRST TO 10"),
     ("createcoop_custom.as::  custom_SetGameType():: \tgame type = ", "3 PERIODS + OT"),
+    ("\toption.TITLE=", "ON"),
+    ("\toption.OPTIONS=", "OFF"),
+    ("\toption.OPTION_LABELS=", "selectItem"),
+    ("[createcoop_custom.as::custom_RestorePersistentDefaults]: restoring defaults "
+     "for gametype RANKED", "custom_RestorePersistentDefaults"),
+    ("[createcoop_custom.as::custom_SetPersistentValues]: setting values for gametype RANKED",
+     "custom_SetPersistentValues"),
 )
 CREATE_SESSION_ROW_HEIGHT = 24
+# The controls that are the single items' rows, in the order of kItemNames in
+# src/nhl3on3_settings.h (their labels come from the client).
+CREATE_SESSION_ITEMS = ("tglFighting", "tglPenalties", "tglCreatedPlays", "tglGameSpeed",
+                        "tglLanguage", "tglLocation", "tglLevel", "tglDNF")
 # Session values (OSDK GS list) the screen sends; the client applies all but
 # the speed on every console (SessionSettings in src/nhl3on3_net.cpp).
 GS_SPEED, GS_SCORE, GS_ITEMS, GS_PERIOD = 0, 1, 2, 3
@@ -892,12 +903,20 @@ def patch_create_session(apt_bytes, const_bytes):
     injuries, fighting, penalties, created plays, location, language, teams).
     This game defines data for none of the versus ones and uses none of them.
 
-    Patched: only PERIOD LENGTH (4 to 20 minutes), RULES (items on or off) and
+    Patched: only PERIOD LENGTH (4 to 20 minutes), RULES (items on or off),
     WIN CONDITION (first to 5 or 10 goals, or 3 periods and overtime, sent as
-    score 0; on the injuries control) are shown and can be selected. The
-    others stay as hidden controls, because the rest of the script reads them.
-    The session is created with the arcade screen's speed (1) and the rows'
-    values.
+    score 0; on the injuries control) and a row for each item
+    (CREATE_SESSION_ITEMS) are shown and can be selected. The others stay as
+    hidden controls, because the rest of the script reads them. The session is
+    created with the arcade screen's speed (1) and the rows' values. The items
+    are one value: 0 for none, else 256 and bit n for item n + 1.
+
+    An invitation showed a group of controls of its own, mcInviteGroup, which
+    has too few; it uses mcCreateGroup too.
+
+    Two functions of the rows that are gone have new bodies:
+    custom_SetPersistentValues turns the items' rows on and off with RULES, and
+    custom_RestorePersistentDefaults returns the items' value.
     """
     data = bytearray(patch_online_text_color(apt_bytes, const_bytes)[0])
     consts = bytearray(const_bytes)
@@ -928,29 +947,64 @@ def patch_create_session(apt_bytes, const_bytes):
     setup = hide + [
         ("pushZero",), ("pushRegister", 1), ("getNamedMember", "gFM"),
         ("callNamedMethodPop", "clearAllItems"),
-        ("pushZero",), ("pushConst", "tglPeriodLength"), ("pushByte", 2),
-        ("callNamedFuncPop", "_initOptionToggle"),
-        ("pushByte", row), ("pushConst", "tglRules"), ("pushByte", 2),
-        ("callNamedFuncPop", "_initOptionToggle"),
-        ("pushByte", 2 * row), ("pushConst", "tglInjuries"), ("pushByte", 2),
-        ("callNamedFuncPop", "_initOptionToggle"),
+    ]
+    for k, name in enumerate(("tglPeriodLength", "tglInjuries", "tglRules", *CREATE_SESSION_ITEMS)):
+        setup += [("pushShort", k * row), ("pushConst", name), ("pushByte", 2),
+                  ("callNamedFuncPop", "_initOptionToggle")]
+    setup += [
+        ("pushConst", "custom_SetPersistentValues"), ("getVariable",), ("pushOne",),
+        ("pushValueOfVar", "mcCreateGroup"), ("getNamedMember", "tglRules"),
+        ("callNamedMethodPop", "setOnChange"),
     ]
 
-    # _initOptionToggle(toggleName: 7, y below the first row: 3), for the
-    # toggle of that name in both groups (one of which is shown).
+    # For each of the items' controls, the last one first, its name in
+    # register `name_reg`. A function has as many registers as the top digit of
+    # its flags says.
+    def each_item(name_reg, body):
+        return [
+            ("pushNull",), *[("pushConst", name) for name in CREATE_SESSION_ITEMS],
+            ("label", "next_item"), ("storeRegister", name_reg), ("pushNull",), ("equals2",),
+            ("branchIfTrue", "items_done"), *body, ("jump", "next_item"),
+            ("label", "items_done"),
+        ]
+
+    def item(name_reg):
+        return [("pushValueOfVar", "mcCreateGroup"), ("pushRegister", name_reg), ("getMember",)]
+
+    # The change handler of RULES. It has to return: the game crashes when a
+    # function called back this way jumps to its end.
+    rules_change = each_item(2, [
+        ("pushZero",), *item(2),
+        ("pushZero",), ("pushValueOfVar", "mcCreateGroup"), ("getNamedMember", "tglRules"),
+        ("pushConst", "getValue"), ("callMethod",), ("branchIfTrue", "item_on"),
+        ("pushConst", "disable"), ("jump", "item_call"),
+        ("label", "item_on"), ("pushConst", "enable"),
+        ("label", "item_call"), ("callMethodPop",),
+    ]) + [("pushUndefined",), ("return",)]
+    items_value = [
+        ("pushZero",), ("pushValueOfVar", "mcCreateGroup"), ("getNamedMember", "tglRules"),
+        ("pushConst", "getValue"), ("callMethod",), ("branchIfTrue", "some"),
+        ("pushZero",), ("return",),
+        ("label", "some"),
+        ("pushOne",), ("storeRegister", 1), ("pop",),
+        *[(n[0], "v_" + n[1]) if n[0] in ("label", "jump", "branchIfTrue") else n for n in each_item(2, [
+            ("pushRegister", 1), ("pushByte", 2), ("multiply",),
+            ("pushZero",), *item(2), ("pushConst", "getValue"), ("callMethod",),
+            ("add2",), ("storeRegister", 1), ("pop",),
+        ])],
+        ("pushRegister", 1), ("return",),
+    ]
+
+    # _initOptionToggle(toggleName: 7, y below the first row: 3).
     dark = ("pushLong", ONLINE_DARK_TEXT)
     toggle = [
-        ("pushZero",), ("storeRegister", 5), ("pop",),
-        ("label", "group"),
-        ("pushValueOfVar", "mcCreateGroup"), ("storeRegister", 6), ("pop",),
-        ("pushRegister", 5), ("not",), ("branchIfTrue", "first"),
-        ("pushValueOfVar", "mcInviteGroup"), ("storeRegister", 6), ("pop",),
-        ("label", "first"),
-        ("pushRegister", 6), ("pushRegister", 7), ("getMember",), ("storeRegister", 4), ("pop",),
+        ("pushValueOfVar", "mcCreateGroup"), ("pushRegister", 7), ("getMember",),
+        ("storeRegister", 4), ("pop",),
         ("pushFalse",), ("pushOne",), ("pushRegister", 4), ("callNamedMethodPop", "setLocalize"),
         ("pushRegister", 4), ("pushConst", "_visible"), ("pushTrue",), ("setMember",),
         ("pushRegister", 4), ("pushConst", "_y"),
-        ("pushRegister", 6), ("getNamedMember", "tglGameType"), ("getNamedMember", "_y"),
+        ("pushValueOfVar", "mcCreateGroup"), ("getNamedMember", "tglGameType"),
+        ("getNamedMember", "_y"),
         ("pushRegister", 3), ("add2",), ("setMember",),
         ("pushRegister", 3), ("branchIfTrue", "rules"),
         # The flag last-pushed first, so it is pushed before the label.
@@ -969,11 +1023,20 @@ def patch_create_session(apt_bytes, const_bytes):
         # Each branch leaves setLabel's arguments below setData's, and the
         # first value in register 2.
         ("label", "rules"),
-        ("pushRegister", 3), ("pushByte", row), ("equals2",), ("not",), ("branchIfTrue", "win"),
+        ("pushRegister", 3), ("pushByte", 2 * row), ("equals2",), ("not",), ("branchIfTrue", "win_or_item"),
         ("pushOne",), ("storeRegister", 2), ("pop",),
         ("pushFalse",), ("pushConst", "RULES"),
         ("pushZero",), ("pushOne",), ("pushByte", 2), ("initArray",),
         ("pushConst", "ITEMS OFF"), ("pushConst", "ITEMS ON"), ("pushByte", 2), ("initArray",),
+        ("jump", "choices"),
+        ("label", "win_or_item"),
+        ("pushRegister", 3), ("pushByte", row), ("equals2",), ("branchIfTrue", "win"),
+        ("pushOne",), ("storeRegister", 2), ("pop",),
+        ("pushFalse",),
+        *lobby_call([("pushShort", 181)], [("pushRegister", 3), ("pushByte", row), ("divide",),
+                                           ("pushByte", 3), ("subtract",)]),
+        ("pushZero",), ("pushOne",), ("pushByte", 2), ("initArray",),
+        ("pushConst", "OFF"), ("pushConst", "ON"), ("pushByte", 2), ("initArray",),
         ("jump", "choices"),
         ("label", "win"),
         ("pushByte", 10), ("storeRegister", 2), ("pop",),
@@ -996,8 +1059,6 @@ def patch_create_session(apt_bytes, const_bytes):
         ("pushConst", ""), ("setMember",),
         ("pushRegister", 4), ("pushOne",), ("pushRegister", 1), ("getNamedMember", "gFM"),
         ("callNamedMethodPop", "addItem"),
-        ("pushRegister", 5), ("increment",), ("storeRegister", 5), ("pop",),
-        ("pushRegister", 5), ("pushByte", 2), ("less2",), ("branchIfTrue", "group"),
     ]
 
     # custom_CreateCriteria: the game mode, and the session's own values.
@@ -1010,7 +1071,8 @@ def patch_create_session(apt_bytes, const_bytes):
 
     criteria = []
     for value, index in (([("pushOne",)], GS_SPEED), (value_of("tglInjuries"), GS_SCORE),
-                         (value_of("tglRules"), GS_ITEMS),
+                         ([("pushZero",), ("pushConst", "custom_RestorePersistentDefaults"),
+                           ("callFunction",)], GS_ITEMS),
                          (value_of("tglPeriodLength"), GS_PERIOD)):
         criteria += value + [("pushByte", index), ("pushByte", 2),
                              ("callNamedFuncPop", "setMatchupValue")]
@@ -1027,7 +1089,37 @@ def patch_create_session(apt_bytes, const_bytes):
         # RESTORE DEFAULTS is only offered for the hidden rows.
         Chunk(0x28E6, 0x28E9, [("pushFalse",), ("pushZero",), ("pop",)]),
         # Values kept from another session of the screen: not for these rows.
-        *disable_calls(data, ((0x23B8, "b23a"), (0x23C4, "b23a")), pool, "ITEMS OFF"),
+        Chunk(0x238C, 0x240E, []),
+        Chunk(0x2470, 0x248C, []),
+        Chunk(0x2538, 0x279B, rules_change),
+        # custom_PostInitScreen starts on the first row, not the last. Its
+        # other two calls stay as they are, moved up over its trace.
+        Chunk(0x18F4, 0x1910, [
+            ("pushTrue",), ("pushOne",), ("callNamedFuncPop", "updateMenuAndTickerHelp"),
+            ("pushValueOfVar", "custom_eventHandler"), ("pushConst", "OSDK_MatchupAdaptor"),
+            ("pushByte", 2), ("pushRegister", 1), ("getNamedMember", "gEaso"),
+            ("callNamedMethodPop", "setOnEvent"),
+            ("pushValueOfVar", "mcCreateGroup"), ("getNamedMember", "tglPeriodLength"),
+            ("pushOne",), ("pushRegister", 1), ("getNamedMember", "gFM"),
+            ("callNamedMethodPop", "selectItem"),
+            ("pushZero",),
+        ]),
+        Chunk(0x2158, 0x2234, items_value),
+        # custom_SetControlReferences, with an invitation: mcCreateGroup's
+        # controls stay enabled, and it is the one that is shown.
+        Chunk(0x13B0, 0x1419, []),
+        Chunk(0x1419, 0x141F, [("pushValueOfVar", "mcInviteGroup"), ("pushConst", "_visible"),
+                               ("pushFalse",), ("setMember",)]),
+        Chunk(0x144D, 0x1452, [("pushConst", "m_currentGroup"),
+                               ("pushValueOfVar", "mcCreateGroup"), ("setVariable",)]),
+        # Without one, as with one: the shared script gets no control for the
+        # skill level, DNF, location or language, so it leaves the items' alone.
+        Chunk(0x149D, 0x14AB, [("pushConst", "ref_tglLevel"), ("pushNull",), ("setVariable",),
+                               ("pushConst", "ref_tglDNF"), ("pushNull",), ("setVariable",),
+                               *[("pushNull",), ("pop",)] * 3]),
+        Chunk(0x14B9, 0x14C7, [("pushConst", "ref_tglLocation"), ("pushNull",), ("setVariable",),
+                               ("pushConst", "ref_tglLanguage"), ("pushNull",), ("setVariable",),
+                               *[("pushNull",), ("pop",)] * 3]),
     ]
     assemble(data, chunks, pool)
     return (bytes(data), [(c.start, c.end) for c in chunks[:4]], pool_at, bytes(consts))

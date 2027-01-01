@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 
@@ -27,5 +28,9 @@ int PrepareCustomRoster();
 // applied; otherwise a content hash of version.txt + roster.json + headshots.
 // Peers that disagree will desync if they start a match.
 std::string RosterOnlineId();
+
+// Type of the player now in a star slot, by the id the menus use for it:
+// 0 all around, 1 fast, 2 strong, or -1 to keep the game's own answer.
+int StarSlotType(uint32_t menu_id);
 
 }  // namespace nhl3on3

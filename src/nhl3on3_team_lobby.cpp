@@ -18,6 +18,7 @@
 //                                                unchanged since the last ask
 //   GetControllerLogin(150 + j)               -> teammate j's label, " (name)"
 //   GetControllerLogin(200 + k)               -> script name k (kScriptNames)
+//   GetControllerLogin(181, n)                -> CREATE SESSION: item n's name
 //   GetControllerLogin(1100 + i, local)       whether player i is on this
 //                                                console
 // Ready status (both screens):
@@ -770,6 +771,11 @@ std::string Handle(const PPCContext& ctx, uint8_t* base, int32_t code) {
   if (code == 180) {
     // CREATE SESSION's first period length: the game's own.
     return std::to_string(nhl3on3::ReadGameSetting(ctx, base, nhl3on3::kPeriodLengthSetting, 20));
+  }
+  if (code == 181) {
+    // CREATE SESSION's name for an item's row.
+    const int32_t item = ArgNumber(ctx, base, 1);
+    return item >= 0 && uint32_t(item) < nhl3on3::kItemCount ? nhl3on3::kItemNames[item] : "";
   }
   std::lock_guard lock(g_lobby.mutex);
   Lobby& lobby = g_lobby;

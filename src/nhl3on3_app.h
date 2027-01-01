@@ -35,6 +35,7 @@
 #include "nhl3on3_stfs.h"
 #include "nhl3on3_ui_patch.h"
 #include "nhl3on3_username.h"
+#include "nhl3on3_window_keys.h"
 
 namespace nhl3on3 {
 
@@ -92,6 +93,7 @@ class Nhl3on3App : public rex::app::TitleApp {
   }
 
   rex::Result<void> OnInit() override {
+    nhl3on3::window_keys::Attach(GetUI());
     nhl3on3::chat_keyboard::Attach(GetUI());
     nhl3on3::SetUI(&GetUI());
 #ifdef NHL3ON3_HAS_SDK_INTERNALS
@@ -106,6 +108,7 @@ class Nhl3on3App : public rex::app::TitleApp {
     nhl3on3::native::Shutdown();
     nhl3on3::SetUI(nullptr);
     nhl3on3::chat_keyboard::Detach();
+    nhl3on3::window_keys::Detach();
     TitleApp::OnShutdown();
   }
 

@@ -66,6 +66,7 @@ std::atomic<uint32_t> g_adapter{0};
 // last put into effect.
 bool g_want_defaults = false;
 std::map<uint32_t, int32_t> g_session;
+std::atomic<uint32_t> g_items{nhl3on3::kAllItems};
 std::atomic<uint32_t> g_change{0};
 std::atomic<uint32_t> g_applied{0};
 // Settings the session changed, to put back after it.
@@ -272,12 +273,20 @@ void UseDefaultGameSettings(bool use_defaults) {
   if (g_want_defaults != use_defaults || !g_session.empty()) {
     g_want_defaults = use_defaults;
     g_session.clear();
+    g_items.store(kAllItems);
     ++g_change;
   }
 }
 
-void SetSessionSettings(const std::map<uint32_t, int32_t>& settings) {
+uint32_t SessionItems() {
+  return g_items.load(std::memory_order_relaxed);
+}
+
+void SetSessionSettings(const std::map<uint32_t, int32_t>& settings, uint32_t items) {
   std::lock_guard lock(g_mutex);
+  if (g_want_defaults && g_items.exchange(items) != items) {
+    REXLOG_INFO("[settings] session items {:02X}", items);
+  }
   if (g_want_defaults && g_session != settings) {
     g_session = settings;
     ++g_change;
